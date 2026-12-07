@@ -67,8 +67,8 @@ struct DataBase {
   int32_t* mPtrPermutedIdxToExpandedIdx{nullptr};
   // optional: if `nullptr`, it is not filled
   // dim: [mTileTokensDim * mTopK + (mNumExperts × mTileTokensDim) - mNumExperts]
-  // Note: this array (mPtrPermutedIdxToTokenIdx) is uninitialized
-  // Any out-of-bounds values are undefined.
+  // Unused rows within active expert tiles are set to -1 to suppress TMA gathers.
+  // Entries beyond the actual padded count remain undefined.
   int32_t* mPtrPermutedIdxToTokenIdx{nullptr};
 
   // optional: if `nullptr`, it is not filled
@@ -130,6 +130,9 @@ struct DataBase {
   int16_t* mPtrRoutingReplayOut{nullptr};
   // optional: final token count for each expert, separate from histogram scratch
   int32_t* mPtrNumTokensPerExpert{nullptr};
+  // Opt-in padding for mPtrPermutedIdxToExpandedIdx; unused capacity is untouched.
+  bool mFillExpandedIdxPadding{false};
+  int32_t mExpandedIdxPadding{0};
 };
 
 template <typename InputT_, typename OutputT_, int MaxNumExperts_, int MaxNumTopExperts_>
@@ -176,6 +179,8 @@ struct KernelParamsBase {
   bool mUseContiguousRouteWindows = false;
   // Optional final token count for each expert, separate from histogram scratch.
   int32_t* mPtrNumTokensPerExpert = nullptr;
+  bool mFillExpandedIdxPadding = false;
+  int32_t mExpandedIdxPadding = 0;
 
   // Public initialization function - make it a template to accept different Data types
   template <typename DataType>
@@ -196,6 +201,8 @@ struct KernelParamsBase {
     mPtrScores = (InputT const*)data.mPtrScores;
     mPtrRoutingReplayOut = data.mPtrRoutingReplayOut;
     mPtrNumTokensPerExpert = data.mPtrNumTokensPerExpert;
+    mFillExpandedIdxPadding = data.mFillExpandedIdxPadding;
+    mExpandedIdxPadding = data.mExpandedIdxPadding;
 
     mNumTokens = data.mNumTokens;
     mNumExperts = data.mNumExperts;
@@ -375,6 +382,7 @@ enum class RoutingPreprocessType {
   Softmax,      // Apply softmax on all expert scores before topK
   Sigmoid,      // Apply sigmoid(score) for topK selection (no bias)
   SigmoidBias,  // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
+  LogitBias,    // Apply score + bias for topK selection (bias in logit space)
 };
 
 enum class RoutingPostprocessType {
@@ -382,7 +390,8 @@ enum class RoutingPostprocessType {
   Softmax,             // Apply softmax on top-K scores
   Sigmoid,             // Apply sigmoid on top-K scores (selection ranks the raw logits)
   SumNormalize,        // Normalize top-K scores by their sum
-  ScaledSumNormalize,  // Recover sigmoid scores, normalize by sum and scale (DeepSeek-style)
+  ScaledSumNormalize,  // Un-biased sigmoid scores, normalized by sum and scaled (LogitBias:
+                       // normalized only if mNormTopkProb)
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

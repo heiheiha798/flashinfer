@@ -19,10 +19,105 @@ Global compilation context management for FlashInfer.
 
 import functools
 import os
-import torch
+import platform
 import logging
 
+import torch
+
 logger = logging.getLogger(__name__)
+
+
+def _visible_nvml_handles(pynvml) -> list:
+    """NVML handles of the CUDA-visible devices, in CUDA ordinal order.
+
+    NVML enumerates every GPU in the system and ignores
+    ``CUDA_VISIBLE_DEVICES``, so a CUDA ordinal is not an NVML index: with
+    ``CUDA_VISIBLE_DEVICES=1,0`` CUDA device 0 is NVML index 1. Entries are
+    either NVML indices or ``GPU-``/``MIG-`` UUIDs, and CUDA drops the first
+    entry it cannot resolve together with everything after it.
+
+    Without ``CUDA_VISIBLE_DEVICES`` the NVML order is used. That matches CUDA
+    for ``CUDA_DEVICE_ORDER=PCI_BUS_ID``; under the default ``FASTEST_FIRST``
+    the order can differ on heterogeneous hosts, but the set of devices — all
+    that :attr:`CompilationContext.TARGET_CUDA_ARCHS` needs — is the same.
+    """
+    all_handles = [
+        pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(pynvml.nvmlDeviceGetCount())
+    ]
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return all_handles
+    uuids = [_as_str(pynvml.nvmlDeviceGetUUID(h)) for h in all_handles]
+    handles = []
+    for entry in visible.split(","):
+        entry = entry.strip()
+        if entry.startswith("MIG-"):
+            try:
+                handles.append(pynvml.nvmlDeviceGetHandleByUUID(entry))
+            except pynvml.NVMLError:
+                break  # CUDA ignores this entry and all later ones
+        elif entry.startswith("GPU-"):
+            # CUDA accepts any unique UUID prefix; NVML lookups need the full UUID.
+            matches = [
+                h
+                for h, u in zip(all_handles, uuids, strict=True)
+                if u.startswith(entry)
+            ]
+            if len(matches) != 1:
+                break
+            handles.append(matches[0])
+        else:
+            try:
+                index = int(entry)
+            except ValueError:
+                break
+            if not 0 <= index < len(all_handles):
+                break  # CUDA stops at a negative or out-of-range ordinal too
+            handles.append(all_handles[index])
+    return handles
+
+
+def _as_str(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def get_visible_device_capabilities() -> list[tuple[int, int]]:
+    """Return (major, minor) per CUDA-visible device without creating a context.
+
+    ``torch.cuda.get_device_capability`` calls ``_lazy_init`` and forces a CUDA
+    context. Import-time callers (JIT workspace naming, availability probes)
+    must not do that — it breaks frameworks that need to control when and where
+    the context is created (#4889). NVML answers the same question with no
+    context, so it is used until CUDA is initialized.
+    """
+    if torch.cuda.is_initialized():
+        return _torch_capabilities()
+
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+    except Exception as e:  # pynvml missing or NVML unavailable (e.g. no libnvidia-ml)
+        logger.debug("NVML unavailable (%s); querying capabilities through torch", e)
+        return _torch_capabilities()
+    try:
+        caps = []
+        for handle in _visible_nvml_handles(pynvml):
+            major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
+            caps.append((int(major), int(minor)))
+        return caps
+    except pynvml.NVMLError as e:
+        logger.debug("NVML query failed (%s); querying capabilities through torch", e)
+        return _torch_capabilities()
+    finally:
+        pynvml.nvmlShutdown()
+
+
+def _torch_capabilities() -> list[tuple[int, int]]:
+    return [
+        torch.cuda.get_device_capability(device)
+        for device in range(torch.cuda.device_count())
+    ]
 
 
 @functools.cache
@@ -46,16 +141,36 @@ def cutlass_supports_sm107() -> bool:
             text = arch_header.read_text()
         except OSError:
             continue
-        # Header found and readable: its Sm107 declaration is authoritative.
-        return "struct Sm107" in text
+        # CUTLASS declaring Sm107 is necessary but not sufficient; nvcc must agree.
+        return "struct Sm107" in text and _nvcc_supports_sm107()
     return False
+
+
+@functools.lru_cache(maxsize=1)
+def _nvcc_supports_sm107() -> bool:
+    """Can the nvcc we will actually invoke emit compute_107a? False on any error."""
+    import subprocess
+
+    from flashinfer.jit.cpp_ext import get_cuda_path
+
+    try:
+        nvcc = os.path.join(get_cuda_path(), "bin", "nvcc")
+        out = subprocess.run(
+            [nvcc, "--list-gpu-arch"], capture_output=True, text=True, timeout=60
+        )
+        if out.returncode != 0:
+            return False
+        return "compute_107" in out.stdout
+    except Exception as e:
+        logger.warning(f"Could not query nvcc for compute_107a support: {e}.")
+        return False
 
 
 class CompilationContext:
     COMMON_NVCC_FLAGS = [
         "-DFLASHINFER_ENABLE_FP8_E8M0",
         "-DFLASHINFER_ENABLE_FP4_E2M1",
-    ]
+    ] + (["-Xcompiler /Zc:preprocessor"] if platform.system() == "Windows" else [])
 
     @staticmethod
     def _normalize_cuda_arch(major: int, minor: int) -> tuple[int, str]:
@@ -63,9 +178,11 @@ class CompilationContext:
         tuple with the correct architecture suffix for nvcc.
 
         SM 9.x  -> 'a' suffix (e.g. compute_90a)
-        SM 12.x -> 'f' suffix with minor version preserved (e.g. compute_120f for SM120, compute_121a for SM121).
-        Each SM 12.x variant gets its own cubin to avoid running SM120 code on SM121 (DGX Spark) which
-        can cause cudaErrorIllegalInstruction. Requires CUDA >= 12.9.
+        SM 12.0 -> allow CUDA 12.8+; prefer the ``f`` suffix on CUDA 12.9+
+        (compute_120f). Keep the 12.8 path available because some consumer
+        Blackwell environments ship torch/cu130 while exposing a 12.8 toolkit.
+        SM 12.1+ -> preserve the minor version and require CUDA >= 12.9
+        (e.g. compute_121a for SM121) so each variant still gets its own cubin.
         SM 10+  -> 'a' suffix (e.g. compute_100a)
         SM < 9  -> no suffix
         """
@@ -74,13 +191,15 @@ class CompilationContext:
         elif major == 12:
             from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 
-            if is_cuda_version_at_least("12.9"):
-                if minor == 0:
+            if minor == 0:
+                if is_cuda_version_at_least("12.9"):
                     return (major, "0f")
-                else:
-                    return (major, str(minor) + "a")
-            else:
-                raise RuntimeError("SM 12.x requires CUDA >= 12.9")
+                if is_cuda_version_at_least("12.8"):
+                    return (major, "0a")
+                raise RuntimeError("SM 120 requires CUDA >= 12.8")
+            if is_cuda_version_at_least("12.9"):
+                return (major, str(minor) + "a")
+            raise RuntimeError("SM 12.1+ requires CUDA >= 12.9")
         elif major >= 10:
             return (major, str(minor) + "a")
         return (major, str(minor))
@@ -101,11 +220,24 @@ class CompilationContext:
                     )
         else:
             try:
-                for device in range(torch.cuda.device_count()):
-                    major, minor = torch.cuda.get_device_capability(device)
+                for major, minor in get_visible_device_capabilities():
                     self.TARGET_CUDA_ARCHS.add(self._normalize_cuda_arch(major, minor))
             except Exception as e:
-                logger.warning(f"Failed to get device capability: {e}.")
+                try:
+                    cuda_available = torch.cuda.is_available()
+                except Exception as availability_error:  # pragma: no cover - defensive
+                    cuda_available = f"<error: {availability_error!r}>"
+                try:
+                    device_count = torch.cuda.device_count()
+                except Exception as device_count_error:  # pragma: no cover - defensive
+                    device_count = f"<error: {device_count_error!r}>"
+                logger.warning(
+                    "Failed to get device capability: %r. "
+                    "torch.cuda.is_available()=%s, torch.cuda.device_count()=%s",
+                    e,
+                    cuda_available,
+                    device_count,
+                )
 
     def get_nvcc_flags_list(
         self,
@@ -129,7 +261,10 @@ class CompilationContext:
         # bundled CUTLASS lacks native compute_107a support; once CUTLASS adds
         # it, callers that opt in with map_sm107_to_100f get native sm107a
         # automatically, with no code change.
-        apply_sm107_mapping = map_sm107_to_100f and not cutlass_supports_sm107()
+        # Second clause is unconditional: callers that never opt in must not emit it.
+        apply_sm107_mapping = (
+            map_sm107_to_100f and not cutlass_supports_sm107()
+        ) or not _nvcc_supports_sm107()
 
         flags = []
         for major, minor in sorted(supported_cuda_archs):

@@ -71,10 +71,10 @@ Optimization notes (each expanded at its definition site):
 
 State checkpoints (opt-in): `compile(has_state_ckpt=True)` returns a callable
 taking `state_ckpt`, `checkpoint_cu_starts`, and `ckpt_interval` (a positive
-multiple of BT).  Each sequence stores its initial state first, followed by
-states at `ckpt_interval` boundaries strictly before the end of the sequence;
-the final state remains a separate output.  This matches the public KDA/Cake
-checkpoint contract.
+multiple of BT).  Without `checkpoint_state_indices`, each sequence stores its
+initial state first, followed by states at interior interval boundaries.  With
+indices, completed boundaries (including an aligned final boundary, excluding
+the initial state) are written directly to the selected rows of `state_ckpt`.
 
 Reproducing the results::
 
@@ -204,7 +204,12 @@ def safe_gate_log2_increment_prehalved(
     if cutlass.const_expr(SAFE_GATE):
         half_scale = cutlass.Float32(GATE_SCALE_LOG2 * 0.5)
         tanh_value = cute.math.tanh(half_scaled_gate, approx=True)
-        return tanh_value * half_scale + half_scale
+        return cute.math.fma(
+            tanh_value,
+            half_scale,
+            half_scale,
+            rounding=cute.math.RoundingMode.NEAREST_EVEN,
+        )
     return half_scaled_gate
 
 
@@ -263,7 +268,7 @@ DEFAULT_SEQLEN: int = 8192
 DEFAULT_BATCH: int = 1
 DEFAULT_HEADS: int = 32
 DEFAULT_SCALE: float = 1.0 / (DK**0.5)
-L2_NORM_EPS: float = 1.0e-12
+L2_NORM_EPS: float = 1.0e-6
 VERIFY_RTOL: float = 1.0e-2
 VERIFY_ATOL: float = 1.0e-3
 
@@ -787,11 +792,12 @@ def _torch_exp2(x: torch.Tensor) -> torch.Tensor:
 def _torch_l2_normalize_qk(
     q: torch.Tensor, k: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """L2-normalize q/k on the head dimension (rsqrt of the squared sum)."""
+    """Apply additive Q/K normalization in FP32."""
 
+    q, k = q.float(), k.float()
     return (
-        torch.nn.functional.normalize(q.float(), p=2.0, dim=-1, eps=L2_NORM_EPS),
-        torch.nn.functional.normalize(k.float(), p=2.0, dim=-1, eps=L2_NORM_EPS),
+        q * torch.rsqrt(q.square().sum(dim=-1, keepdim=True) + L2_NORM_EPS),
+        k * torch.rsqrt(k.square().sum(dim=-1, keepdim=True) + L2_NORM_EPS),
     )
 
 
@@ -1715,13 +1721,12 @@ def cg0_materialize_decay_operands(
 
     q_sum_sq = warp_group_sum_8(q_sum_sq)
     k_sum_sq = warp_group_sum_8(k_sum_sq)
-    norm_floor_sq = cutlass.Float32(L2_NORM_EPS * L2_NORM_EPS)
     q_inv_norm = cute.math.rsqrt(
-        cute.math.max(q_sum_sq, norm_floor_sq, ftz=True),
+        q_sum_sq + cutlass.Float32(L2_NORM_EPS),
         fastmath=True,
     )
     k_inv_norm = cute.math.rsqrt(
-        cute.math.max(k_sum_sq, norm_floor_sq, ftz=True),
+        k_sum_sq + cutlass.Float32(L2_NORM_EPS),
         fastmath=True,
     )
 
@@ -4592,6 +4597,56 @@ def tcgen05_store_final_state_tmem(
                 )
 
 
+PACKED_METADATA_THREADS: int = 256
+
+
+@cute.kernel
+def packed_metadata_kernel(
+    cu_seqlens: cute.Tensor,
+    seq_order: cute.Tensor,
+    cu_chunks: cute.Tensor,
+    generate_seq_order: cutlass.Int32,
+    generate_cu_chunks: cutlass.Int32,
+) -> None:
+    """Build packed scheduling metadata from device-resident prefix offsets."""
+
+    tidx, _, _ = cute.arch.thread_idx()
+    n_seq = cutlass.Int32(seq_order.shape[0])
+    if generate_seq_order != cutlass.Int32(0):
+        for index in cutlass.range(tidx, n_seq, PACKED_METADATA_THREADS):
+            seq_order[index] = cutlass.Int32(index)
+        cute.arch.sync_threads()
+
+        # Stable descending-length order.  The issue workload has at most 64
+        # sequences; odd-even transposition keeps the implementation compact
+        # and supports a runtime sequence count without temporary storage.
+        for phase in cutlass.range(n_seq):
+            parity = phase & cutlass.Int32(1)
+            pair_count = (n_seq - parity) // cutlass.Int32(2)
+            for pair in cutlass.range(tidx, pair_count, PACKED_METADATA_THREADS):
+                left = parity + pair * cutlass.Int32(2)
+                right = left + cutlass.Int32(1)
+                left_seq = cutlass.Int32(seq_order[left])
+                right_seq = cutlass.Int32(seq_order[right])
+                left_len = cu_seqlens[left_seq + 1] - cu_seqlens[left_seq]
+                right_len = cu_seqlens[right_seq + 1] - cu_seqlens[right_seq]
+                swap = (right_len > left_len) | (
+                    (right_len == left_len) & (right_seq < left_seq)
+                )
+                if swap:
+                    seq_order[left] = right_seq
+                    seq_order[right] = left_seq
+            cute.arch.sync_threads()
+
+    if (generate_cu_chunks != cutlass.Int32(0)) & (tidx == cutlass.Int32(0)):
+        cu_chunks[0] = cutlass.Int32(0)
+        total_chunks = cutlass.Int32(0)
+        for index in cutlass.range(n_seq):
+            seq_len = cutlass.Int32(cu_seqlens[index + 1] - cu_seqlens[index])
+            total_chunks += (seq_len + cutlass.Int32(BT - 1)) // cutlass.Int32(BT)
+            cu_chunks[index + 1] = total_chunks
+
+
 @cute.kernel
 def kernel(
     tma_desc_q: cutlass.GridConstant[cuda.TensorMap],
@@ -4616,6 +4671,7 @@ def kernel(
     SCALE: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
+    checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
     GATE_SCALE_LOG2: cutlass.Constexpr,
@@ -5679,22 +5735,38 @@ def kernel(
             ckpt_stride = checkpoint_stride_chunks
             ckpt_next = ckpt_stride
             ckpt_slot = cutlass.Int32(cu_ckpts[bidx])
-        tcgen05_store_initial_state_tmem(
-            tmem_raw_addr,
-            initial_state,
-            state_ckpt,
-            ckpt_slot,
-            state_slot,
-            bidy,
-            cutlass.Int32(0),
-            warp_idx,
-            lane,
-            HALF=False,
-        )
+        if cutlass.const_expr(checkpoint_state_indices is not None):
+            tcgen05_store_initial_state_tmem(
+                tmem_raw_addr,
+                initial_state,
+                None,
+                cutlass.Int32(0),
+                state_slot,
+                bidy,
+                cutlass.Int32(0),
+                warp_idx,
+                lane,
+                HALF=False,
+            )
+        else:
+            tcgen05_store_initial_state_tmem(
+                tmem_raw_addr,
+                initial_state,
+                state_ckpt,
+                ckpt_slot,
+                state_slot,
+                bidy,
+                cutlass.Int32(0),
+                warp_idx,
+                lane,
+                HALF=False,
+            )
         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         state_input_ready_arrive(initial_state_ready_mbar)
         shared_acc_event_id = cutlass.Int32(0)
-        if cutlass.const_expr(state_ckpt is not None):
+        if cutlass.const_expr(
+            state_ckpt is not None and checkpoint_state_indices is None
+        ):
             # cu_ckpts supplies the per-sequence base slot offsets.  A
             # loop-carried counter replaces a per-chunk div/mod.
             ckpt_slot += cutlass.Int32(1)
@@ -5781,16 +5853,26 @@ def kernel(
             if cutlass.const_expr(state_ckpt is not None):
                 # Peeled chunk 0's checkpoint (fires only for stride 1, i.e. a
                 # checkpoint every BT tokens).
-                if (ckpt_next == cutlass.Int32(1)) & (cutlass.Int32(1) < num_chunks):
+                checkpoint_due = ckpt_next == cutlass.Int32(1)
+                if cutlass.const_expr(checkpoint_state_indices is not None):
+                    checkpoint_due = checkpoint_due & (cutlass.Int32(BT) <= seqlen)
+                else:
+                    checkpoint_due = checkpoint_due & (cutlass.Int32(1) < num_chunks)
+                if checkpoint_due:
                     tcgen05_wait_acc_buffer_ready(k_restore_consumed_mbar.subview(0), 0)
-                    if (ckpt_slot >= cutlass.Int32(0)) & (
-                        ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                    checkpoint_output_slot = ckpt_slot
+                    if cutlass.const_expr(checkpoint_state_indices is not None):
+                        checkpoint_output_slot = cutlass.Int32(
+                            checkpoint_state_indices[ckpt_slot]
+                        )
+                    if (checkpoint_output_slot >= cutlass.Int32(0)) & (
+                        checkpoint_output_slot < cutlass.Int32(state_ckpt.shape[0])
                     ):
                         tcgen05_store_final_state_tmem(
                             tmem_raw_addr,
                             KDA_TMEM_FINAL_STATE_ACC_COL_OFFSET,
                             state_ckpt,
-                            ckpt_slot,
+                            checkpoint_output_slot,
                             bidy,
                             cutlass.Int32(0),
                             warp_idx,
@@ -5928,21 +6010,33 @@ def kernel(
                 # post-loop final store waits (the chunk's state-update MMA has
                 # committed), then reuse the final-state store routine with the
                 # flat checkpoint slot standing in for the sequence index.
-                if (chunk + cutlass.Int32(1) == ckpt_next) & (
-                    chunk + cutlass.Int32(1) < num_chunks
-                ):
+                checkpoint_due = chunk + cutlass.Int32(1) == ckpt_next
+                if cutlass.const_expr(checkpoint_state_indices is not None):
+                    checkpoint_due = checkpoint_due & (
+                        (chunk + cutlass.Int32(1)) * cutlass.Int32(BT) <= seqlen
+                    )
+                else:
+                    checkpoint_due = checkpoint_due & (
+                        chunk + cutlass.Int32(1) < num_chunks
+                    )
+                if checkpoint_due:
                     tcgen05_wait_acc_buffer_ready(
                         k_restore_consumed_mbar.subview(chunk % DECAY_STAGE_COUNT),
                         (chunk // DECAY_STAGE_COUNT) % 2,
                     )
-                    if (ckpt_slot >= cutlass.Int32(0)) & (
-                        ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                    checkpoint_output_slot = ckpt_slot
+                    if cutlass.const_expr(checkpoint_state_indices is not None):
+                        checkpoint_output_slot = cutlass.Int32(
+                            checkpoint_state_indices[ckpt_slot]
+                        )
+                    if (checkpoint_output_slot >= cutlass.Int32(0)) & (
+                        checkpoint_output_slot < cutlass.Int32(state_ckpt.shape[0])
                     ):
                         tcgen05_store_final_state_tmem(
                             tmem_raw_addr,
                             KDA_TMEM_FINAL_STATE_ACC_COL_OFFSET,
                             state_ckpt,
-                            ckpt_slot,
+                            checkpoint_output_slot,
                             bidy,
                             cutlass.Int32(0),
                             warp_idx,
@@ -6005,6 +6099,22 @@ def kernel(
 
 
 @cute.jit
+def _token_major_tma_view(tensor: cute.Tensor) -> cute.Tensor:
+    # The packed batch mode is unused; keep its stride small even for a large
+    # token pitch. Token strides remain Int64 runtime values in the descriptor.
+    batch_stride = cutlass.Int64(tensor.shape[3])
+    if tensor.shape[0] != 1:
+        batch_stride = tensor.stride[0]
+    return cute.make_tensor(
+        tensor.iterator,
+        cute.make_layout(
+            (tensor.shape[3], tensor.shape[1], tensor.shape[2], tensor.shape[0]),
+            stride=(1, tensor.stride[1], tensor.stride[2], batch_stride),
+        ),
+    )
+
+
+@cute.jit
 def host(
     q: cute.Tensor,
     k: cute.Tensor,
@@ -6023,32 +6133,20 @@ def host(
     SCALE: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
+    checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
     GATE_SCALE_LOG2: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
 ) -> None:
-    packed_batch = q.shape[0]
     num_sequences = cu_seqlens.shape[0] - 1
-    seqlen = q.shape[1]
     heads = q.shape[2]
-    # Token-major activations: memory order [T, H, D] (token stride = D*heads),
-    # so packed [1, T_total, H, D] / batched [B, T, H, D] callers are read
-    # directly with no transpose.
-    qk_layout = cute.make_layout(
-        (DK, seqlen, heads, packed_batch),
-        stride=(1, DK * heads, DK, DK * seqlen * heads),
-    )
-    v_layout = cute.make_layout(
-        (DV, seqlen, heads, packed_batch),
-        stride=(1, DV * heads, DV, DV * seqlen * heads),
-    )
-    q_tma = cute.make_tensor(q.iterator, qk_layout)
-    k_tma = cute.make_tensor(k.iterator, qk_layout)
-    v_tma = cute.make_tensor(v.iterator, v_layout)
-    gate_tma = cute.make_tensor(raw_gate.iterator, qk_layout)
-    out_tma = cute.make_tensor(out.iterator, v_layout)
+    q_tma = _token_major_tma_view(q)
+    k_tma = _token_major_tma_view(k)
+    v_tma = _token_major_tma_view(v)
+    gate_tma = _token_major_tma_view(raw_gate)
+    out_tma = _token_major_tma_view(out)
     raw_f16_tma_box = (RAW_F16_TMA_SWIZZLE_ELEMS, BT, 1, 1)
     raw_f32_tma_box = (RAW_F32_TMA_SWIZZLE_ELEMS, BT, 1, 1)
     o_tma_box = (O_TMA_SWIZZLE_ELEMS, BT, 1, 1)
@@ -6137,6 +6235,7 @@ def host(
         SCALE,
         state_ckpt,
         cu_ckpts,
+        checkpoint_state_indices,
         checkpoint_stride_chunks,
         SAFE_GATE,
         GATE_SCALE_LOG2,
@@ -6704,30 +6803,24 @@ def host_prep(
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
 ) -> None:
-    seqlen = q.shape[1]
     heads = q.shape[2]
-    # Token-major user activations (see host()).
-    qk_layout = cute.make_layout(
-        (DK, seqlen, heads, 1),
-        stride=(1, DK * heads, DK, DK * seqlen * heads),
-    )
     raw_f16_tma_box = (RAW_F16_TMA_SWIZZLE_ELEMS, BT, 1, 1)
     raw_f32_tma_box = (RAW_F32_TMA_SWIZZLE_ELEMS, BT, 1, 1)
     tma_desc_q = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(q.iterator, qk_layout),
+        _token_major_tma_view(q),
         box_dims=raw_f16_tma_box,
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
     )
     tma_desc_k = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(k.iterator, qk_layout),
+        _token_major_tma_view(k),
         box_dims=raw_f16_tma_box,
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
     )
     gate_tma_box = raw_f32_tma_box if gate_dtype_is_f32(gate_dtype) else raw_f16_tma_box
     tma_desc_gate = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(raw_gate.iterator, qk_layout),
+        _token_major_tma_view(raw_gate),
         box_dims=gate_tma_box,
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
@@ -6803,26 +6896,6 @@ def host_prep(
 
 
 _PLAN_CACHE: dict = {}
-_LPT_SEQUENCE_ORDER_CACHE: dict = {}
-
-
-def _lpt_sequence_order(cu_seqlens: torch.Tensor) -> torch.Tensor:
-    """Cached longest-processing-time-first order for packed engine calls."""
-
-    cu_list = _cu_seqlens_contents(cu_seqlens)
-    key = (cu_list, str(cu_seqlens.device))
-    order = _LPT_SEQUENCE_ORDER_CACHE.get(key)
-    if order is None:
-        lengths = [
-            cu_list[index + 1] - cu_list[index] for index in range(len(cu_list) - 1)
-        ]
-        order = torch.tensor(
-            sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True),
-            dtype=torch.int32,
-            device=cu_seqlens.device,
-        )
-        _LPT_SEQUENCE_ORDER_CACHE[key] = order
-    return order
 
 
 def _plan(cu_seqlens: torch.Tensor) -> dict:
@@ -7292,13 +7365,12 @@ def cg0_materialize_prep_operands(
 
     q_sum_sq = warp_group_sum_8(q_sum_sq)
     k_sum_sq = warp_group_sum_8(k_sum_sq)
-    norm_floor_sq = cutlass.Float32(L2_NORM_EPS * L2_NORM_EPS)
     q_inv_norm = cute.math.rsqrt(
-        cute.math.max(q_sum_sq, norm_floor_sq, ftz=True),
+        q_sum_sq + cutlass.Float32(L2_NORM_EPS),
         fastmath=True,
     )
     k_inv_norm = cute.math.rsqrt(
-        cute.math.max(k_sum_sq, norm_floor_sq, ftz=True),
+        k_sum_sq + cutlass.Float32(L2_NORM_EPS),
         fastmath=True,
     )
 
@@ -7665,7 +7737,9 @@ def kernel_prep(
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tidx % THREADS_PER_WARP
 
-    total_chunks = cutlass.Int32(ws_qk.shape[2])
+    # The workspace extent is a graph-static capacity.  The device-generated
+    # prefix carries the actual count for the current replay.
+    total_chunks = cutlass.Int32(cu_chunks[cu_chunks.shape[0] - 1])
     gchunk_stride = cutlass.Int32(1)
     chunk_lo = bidx * chunks_per_cta
     my_chunks = total_chunks - chunk_lo
@@ -8347,6 +8421,19 @@ def tcgen05_chain_load_qstate_output_tmem(
 
 
 @cute.jit
+def zero_chain_v_tail(v_stage, lane, valid_rows, input_dtype: cutlass.Constexpr):
+    """Exclude non-finite packed neighbours before V enters the MMA."""
+    if valid_rows < cutlass.Int32(BT):
+        zero = input_dtype(0.0)
+        zeros = cutlass.Vector.from_elements((zero,) * 8, input_dtype)
+        for row in cutlass.range_constexpr(BT):
+            if (row >= valid_rows) & (lane < DV_HALF // 8):
+                idx = raw_f16_s128_smem_index(row, lane * 8)
+                (v_stage.data_ptr() + idx).store(zeros, alignment=16)
+        prims.bar_warp_sync(cute.arch.FULL_MASK)
+
+
+@cute.jit
 def tma_chain_stage_load_inputs(
     tma_desc_kd: cutlass.GridConstant[cuda.TensorMap],
     tma_desc_w: cutlass.GridConstant[cuda.TensorMap],
@@ -8577,6 +8664,7 @@ def kernel_chain_dv2(
     SCALE: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
+    checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
 ) -> None:
     """kernel 2, DV-split: each CTA owns half the hidden dimension.
@@ -8630,8 +8718,10 @@ def kernel_chain_dv2(
     u_input_ready_mbar = cutlass.Array(
         cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8
     )
+    # Two slots: warp 12 commits stateq_done before its wait, so one slot can
+    # complete twice before warp 12 polls it.
     update_ready_mbar = cutlass.Array(
-        cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8
+        cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8
     )
     shared_acc_ready_mbar = cutlass.Array(
         cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8
@@ -8740,7 +8830,8 @@ def kernel_chain_dv2(
                 prims.mbarrier_init(stateq_done_mbar.subview(stage), 1)
             # CG1 fuses the right-half pack/scale while idle CG0 warps 4-7
             # fuse the left half. Both groups must finish before delta.
-            prims.mbarrier_init(update_ready_mbar, 8)
+            for stage in cutlass.range_constexpr(2):
+                prims.mbarrier_init(update_ready_mbar.subview(stage), 8)
             for stage in cutlass.range_constexpr(K2_QSTATE_STAGE_COUNT):
                 prims.mbarrier_init(qstate_acc_ready_mbar.subview(stage), 1)
             prims.mbarrier_init(final_state_stored_mbar, 8)
@@ -8825,12 +8916,21 @@ def kernel_chain_dv2(
             tma_full * cutlass.Int32(K2_TMA_MBAR_STAGE_COUNT - 1)
             + (cutlass.Int32(1) - tma_full) * num_chunks
         )
+        # The lookahead keeps the partial final V tile in the drain.
+        ready_chunk = num_chunks - tma_tail
         for _tail in cutlass.range(tma_tail, unroll=1):
             tma_transfer_wait(tma_mbar.subview(wait_mbar_slot), tma_phase)
             wait_mbar_slot, wait_wrapped = advance_ring_stage(
                 wait_mbar_slot, 1, K2_TMA_MBAR_STAGE_COUNT
             )
             tma_phase = tma_phase ^ wait_wrapped
+            zero_chain_v_tail(
+                v_raw_smem.subview(ready_stage * V_TILE_ELEMS),
+                lane,
+                seqlen - ready_chunk * cutlass.Int32(BT),
+                input_dtype,
+            )
+            ready_chunk += cutlass.Int32(1)
             raw_ready_arrive(raw_ready_mbar.subview(ready_stage))
             ready_stage, _ = advance_ring_stage(ready_stage, 1, K2_RAW_STAGE_COUNT)
 
@@ -8838,7 +8938,6 @@ def kernel_chain_dv2(
     elif warp_idx == ROLES.super_mma:
         tmem_raw_addr = tmem_ptr_i32.load()
         si_phase12 = cutlass.Int32(0)
-        upd_phase12 = cutlass.Int32(0)
         for chunk in cutlass.range(num_chunks, unroll=1):
             raw_stage = chunk % K2_RAW_STAGE_COUNT
             qstate_stage = chunk % K2_QSTATE_STAGE_COUNT
@@ -8857,6 +8956,11 @@ def kernel_chain_dv2(
                 raw_ready_mbar.subview(raw_stage),
                 (chunk // K2_RAW_STAGE_COUNT) % 2,
             )
+            # The state projection MMA below reads every K-block of state_as_input,
+            # but state_input_ready only covers the right half (packed by CG1). The
+            # left half is packed by CG0 and signalled on state_input_ready_l, which
+            # warp 13 waits before its own state x k MMA; wait for it here as well.
+            state_input_ready_wait(state_input_ready_l_mbar, chunk % 2)
             si_phase12 = state_input_ready_wait(state_input_ready_mbar, si_phase12)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             output_ready_wait(
@@ -8875,7 +8979,7 @@ def kernel_chain_dv2(
                 True,
                 DV_HALF,
             )
-            upd_phase12 = update_ready_wait(update_ready_mbar, upd_phase12)
+            update_ready_wait(update_ready_mbar.subview(chunk % 2), (chunk // 2) % 2)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             xpack_col12 = tcgen05_shared_input_tmem_col_offset(acc_stage)
             tcgen05_chain_issue_qkv_mma(
@@ -8893,7 +8997,6 @@ def kernel_chain_dv2(
         tmem_raw_addr = tmem_ptr_i32.load()
         si_l_phase = cutlass.Int32(0)
         si_phase = cutlass.Int32(0)
-        upd_phase = cutlass.Int32(0)
         for chunk in cutlass.range(num_chunks, unroll=1):
             raw_stage = chunk % K2_RAW_STAGE_COUNT
             raw_phase = (chunk // K2_RAW_STAGE_COUNT) % 2
@@ -8935,7 +9038,7 @@ def kernel_chain_dv2(
             )
 
             xpack_col = tcgen05_shared_input_tmem_col_offset(acc_stage)
-            upd_phase = update_ready_wait(update_ready_mbar, upd_phase)
+            update_ready_wait(update_ready_mbar.subview(chunk % 2), (chunk // 2) % 2)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tcgen05_chain_issue_delta_half_mma(
                 w_stage_smem, tmem_raw_addr, xpack_col, input_dtype, 0
@@ -8997,19 +9100,35 @@ def kernel_chain_dv2(
             ckpt_stride = checkpoint_stride_chunks
             ckpt_next = ckpt_stride
             ckpt_slot = cutlass.Int32(cu_ckpts[bidx])
-        tcgen05_store_initial_state_tmem(
-            tmem_raw_addr,
-            initial_state,
-            state_ckpt,
-            ckpt_slot,
-            state_slot,
-            bidy,
-            dv_half,
-            warp_idx,
-            lane,
-            HALF=True,
-        )
-        if cutlass.const_expr(state_ckpt is not None):
+        if cutlass.const_expr(checkpoint_state_indices is not None):
+            tcgen05_store_initial_state_tmem(
+                tmem_raw_addr,
+                initial_state,
+                None,
+                cutlass.Int32(0),
+                state_slot,
+                bidy,
+                dv_half,
+                warp_idx,
+                lane,
+                HALF=True,
+            )
+        else:
+            tcgen05_store_initial_state_tmem(
+                tmem_raw_addr,
+                initial_state,
+                state_ckpt,
+                ckpt_slot,
+                state_slot,
+                bidy,
+                dv_half,
+                warp_idx,
+                lane,
+                HALF=True,
+            )
+        if cutlass.const_expr(
+            state_ckpt is not None and checkpoint_state_indices is None
+        ):
             ckpt_slot += cutlass.Int32(1)
         if num_chunks > 0:
             diag_raw_stage = diag_raw_smem.subview(0)
@@ -9054,22 +9173,32 @@ def kernel_chain_dv2(
                 input_dtype,
             )
             post_scale_lane = cute.arch.lane_idx()
-            update_ready_arrive(update_ready_mbar)
+            update_ready_arrive(update_ready_mbar.subview(0))
             if cutlass.const_expr(state_ckpt is not None):
                 # Peeled chunk 0's checkpoint (stride 1 only).
-                if (ckpt_next == cutlass.Int32(1)) & (cutlass.Int32(1) < num_chunks):
+                checkpoint_due = ckpt_next == cutlass.Int32(1)
+                if cutlass.const_expr(checkpoint_state_indices is not None):
+                    checkpoint_due = checkpoint_due & (cutlass.Int32(BT) <= seqlen)
+                else:
+                    checkpoint_due = checkpoint_due & (cutlass.Int32(1) < num_chunks)
+                if checkpoint_due:
                     tcgen05_wait_acc_buffer_ready(
                         k_restore_consumed_l_mbar.subview(0), 0
                     )
                     tcgen05_wait_acc_buffer_ready(k_restore_consumed_mbar.subview(0), 0)
-                    if (ckpt_slot >= cutlass.Int32(0)) & (
-                        ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                    checkpoint_output_slot = ckpt_slot
+                    if cutlass.const_expr(checkpoint_state_indices is not None):
+                        checkpoint_output_slot = cutlass.Int32(
+                            checkpoint_state_indices[ckpt_slot]
+                        )
+                    if (checkpoint_output_slot >= cutlass.Int32(0)) & (
+                        checkpoint_output_slot < cutlass.Int32(state_ckpt.shape[0])
                     ):
                         tcgen05_store_final_state_tmem(
                             tmem_raw_addr,
                             KDA_TMEM_STATE_COL_OFFSET,
                             state_ckpt,
-                            ckpt_slot,
+                            checkpoint_output_slot,
                             bidy,
                             dv_half,
                             warp_idx,
@@ -9124,14 +9253,21 @@ def kernel_chain_dv2(
                 input_dtype,
             )
             post_scale_lane = cute.arch.lane_idx()
-            update_ready_arrive(update_ready_mbar)
+            update_ready_arrive(update_ready_mbar.subview(chunk % 2))
             if cutlass.const_expr(state_ckpt is not None):
                 # Same contract as the engine-side checkpoint; both M=64 TMEM
                 # halves wait their own k_restore parity slot (the same wait
                 # the post-loop final store performs) before draining.
-                if (chunk + cutlass.Int32(1) == ckpt_next) & (
-                    chunk + cutlass.Int32(1) < num_chunks
-                ):
+                checkpoint_due = chunk + cutlass.Int32(1) == ckpt_next
+                if cutlass.const_expr(checkpoint_state_indices is not None):
+                    checkpoint_due = checkpoint_due & (
+                        (chunk + cutlass.Int32(1)) * cutlass.Int32(BT) <= seqlen
+                    )
+                else:
+                    checkpoint_due = checkpoint_due & (
+                        chunk + cutlass.Int32(1) < num_chunks
+                    )
+                if checkpoint_due:
                     tcgen05_wait_acc_buffer_ready(
                         k_restore_consumed_l_mbar.subview(chunk % 2),
                         (chunk // 2) % 2,
@@ -9140,14 +9276,19 @@ def kernel_chain_dv2(
                         k_restore_consumed_mbar.subview(chunk % 2),
                         (chunk // 2) % 2,
                     )
-                    if (ckpt_slot >= cutlass.Int32(0)) & (
-                        ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                    checkpoint_output_slot = ckpt_slot
+                    if cutlass.const_expr(checkpoint_state_indices is not None):
+                        checkpoint_output_slot = cutlass.Int32(
+                            checkpoint_state_indices[ckpt_slot]
+                        )
+                    if (checkpoint_output_slot >= cutlass.Int32(0)) & (
+                        checkpoint_output_slot < cutlass.Int32(state_ckpt.shape[0])
                     ):
                         tcgen05_store_final_state_tmem(
                             tmem_raw_addr,
                             KDA_TMEM_STATE_COL_OFFSET,
                             state_ckpt,
-                            ckpt_slot,
+                            checkpoint_output_slot,
                             bidy,
                             dv_half,
                             warp_idx,
@@ -9219,7 +9360,7 @@ def kernel_chain_dv2(
                     cutlass.Int32(0),
                 )
                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                update_ready_arrive(update_ready_mbar)
+                update_ready_arrive(update_ready_mbar.subview(0))
             for chunk in cutlass.range(1, num_chunks, 1, unroll=1):
                 prev = chunk - cutlass.Int32(1)
                 raw_stage = chunk % K2_RAW_STAGE_COUNT
@@ -9258,7 +9399,7 @@ def kernel_chain_dv2(
                     state_input_ready_l_mbar,
                     0,
                 )
-                update_ready_arrive(update_ready_mbar)
+                update_ready_arrive(update_ready_mbar.subview(chunk % 2))
 
 
 @cute.jit
@@ -9281,13 +9422,13 @@ def host_chain_dv2(
     SCALE: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
+    checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     THREADS: cutlass.Constexpr,
 ) -> None:
     """DV2 host: identical tensor maps to the base chain host, doubled grid-y."""
 
     num_sequences = cu_seqlens.shape[0] - 1
-    seqlen = v.shape[1]
     heads = v.shape[2]
     ws_rows = ws_kd.shape[2]
     num_chunks_total = ws_qk.shape[2]
@@ -9302,10 +9443,6 @@ def host_chain_dv2(
     tile_layout = cute.make_layout(
         (DK, ws_rows, heads, 1),
         stride=(1, DK, tile_head_stride, DK),
-    )
-    v_layout = cute.make_layout(
-        (DV, seqlen, heads, 1),
-        stride=(1, DV * heads, DV, DV * seqlen * heads),
     )
     diag_layout = cute.make_layout(
         (DIAG_REC_ELEMS, num_chunks_total, heads, 1),
@@ -9345,7 +9482,7 @@ def host_chain_dv2(
         swizzle=cuda.TensorMapSwizzle.s128b,
     )
     tma_desc_v = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(v.iterator, v_layout),
+        _token_major_tma_view(v),
         box_dims=f16_box,
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
@@ -9363,7 +9500,7 @@ def host_chain_dv2(
         swizzle=cuda.TensorMapSwizzle.none,
     )
     tma_desc_o = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(out.iterator, v_layout),
+        _token_major_tma_view(out),
         box_dims=(O_TMA_SWIZZLE_ELEMS, BT, 1, 1),
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
@@ -9387,6 +9524,7 @@ def host_chain_dv2(
         SCALE,
         state_ckpt,
         cu_ckpts,
+        checkpoint_state_indices,
         checkpoint_stride_chunks,
     ).launch(
         grid=(num_sequences, launch_heads * 2, 1),
@@ -9423,8 +9561,10 @@ def host_unified(
     beta: cute.Tensor,
     cu_seqlens: cute.Tensor,
     seq_order: cute.Tensor,
+    generate_seq_order: cutlass.Int32,
     state_indices: cute.Tensor | None,
     cu_chunks: cute.Tensor,
+    generate_cu_chunks: cutlass.Int32,
     ws_kd: cute.Tensor,
     ws_qd: cute.Tensor,
     ws_w: cute.Tensor,
@@ -9442,6 +9582,7 @@ def host_unified(
     scale: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
+    checkpoint_state_indices: cute.Tensor | None,
     SAFE_GATE: cutlass.Constexpr,
     GATE_SCALE_LOG2: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
@@ -9452,6 +9593,21 @@ def host_unified(
     heads = q.shape[2]
     h32 = cutlass.Int32(heads)
     z = cutlass.Int32(0)
+    if (generate_seq_order != z) | (generate_cu_chunks != z):
+        # A separate launch supplies the grid-wide publication boundary needed
+        # before either the persistent engine or decomposed kernels consume the
+        # generated metadata.  The launch is captured as part of a CUDA Graph.
+        packed_metadata_kernel(
+            cu_seqlens,
+            seq_order,
+            cu_chunks,
+            generate_seq_order,
+            generate_cu_chunks,
+        ).launch(
+            grid=(1, 1, 1),
+            block=(PACKED_METADATA_THREADS, 1, 1),
+            stream=stream_a,
+        )
     # Route selection.  MODE is a COMPILE-TIME constexpr:
     #   MODE is None    -> RUNTIME routing (both routes emitted, one .o handles
     #                      all shapes) — the default build.
@@ -9519,6 +9675,7 @@ def host_unified(
             scale,
             state_ckpt,
             cu_ckpts,
+            checkpoint_state_indices,
             checkpoint_stride_chunks,
             THREADS,
         )
@@ -9542,6 +9699,7 @@ def host_unified(
             scale,
             state_ckpt,
             cu_ckpts,
+            checkpoint_state_indices,
             checkpoint_stride_chunks,
             SAFE_GATE,
             GATE_SCALE_LOG2,
@@ -9557,6 +9715,7 @@ def _unified_fakes(
     has_state_out: bool,
     has_state_ckpt: bool,
     has_state_indices: bool,
+    has_checkpoint_state_indices: bool,
     gate_dtype: type = cutlass.BFloat16,
 ) -> tuple:
     """Union fake-tensor set for the single `host_unified` compile.
@@ -9575,9 +9734,16 @@ def _unified_fakes(
     ss = cute.sym_int64(divisibility=1)
     sc = cute.sym_int64(divisibility=1)
     sc16 = cute.sym_int64(divisibility=16)
-    fq = F(dtype, (1, ss, sh, DK), stride_order=(3, 2, 1, 0), assumed_align=16)
-    fk = F(dtype, (1, ss, sh, DK), stride_order=(3, 2, 1, 0), assumed_align=16)
-    fv = F(dtype, (1, ss, sh, DV), stride_order=(3, 2, 1, 0), assumed_align=16)
+
+    def qkv_fake(dim):
+        return cute.runtime.make_fake_tensor(
+            dtype,
+            shape=(1, ss, sh, dim),
+            stride=(cute.sym_int64(), cute.sym_int64(divisibility=8), dim, 1),
+            assumed_align=16,
+        )
+
+    fq, fk, fv = qkv_fake(DK), qkv_fake(DK), qkv_fake(DV)
     fgate = F(gate_dtype, (1, ss, sh, DK), stride_order=(3, 2, 1, 0), assumed_align=16)
     fa_log = F(cutlass.Float32, (sh,), stride_order=(0,), assumed_align=16)
     fdt = F(cutlass.Float32, (sh, DK), stride_order=(1, 0), assumed_align=16)
@@ -9629,9 +9795,20 @@ def _unified_fakes(
             state_dtype, (sk, sh, DV, DK), stride_order=(3, 2, 1, 0), assumed_align=16
         )
         fcuk = F(cutlass.Int64, (scuk,), stride_order=(0,), assumed_align=8)
+        fcheckpoint_state_indices = (
+            F(
+                cutlass.Int32,
+                (cute.sym_int64(divisibility=1),),
+                stride_order=(0,),
+                assumed_align=4,
+            )
+            if has_checkpoint_state_indices
+            else None
+        )
     else:
         fckpt = None
         fcuk = None
+        fcheckpoint_state_indices = None
     return (
         (
             fq,
@@ -9643,8 +9820,10 @@ def _unified_fakes(
             fbeta,
             fcu,
             forder,
+            0,  # generate_seq_order
             fstate_indices,
             fcuc,
+            0,  # generate_cu_chunks
             fkd,
             fqd,
             fw,
@@ -9656,6 +9835,7 @@ def _unified_fakes(
         ),
         fckpt,
         fcuk,
+        fcheckpoint_state_indices,
     )
 
 
@@ -9691,6 +9871,27 @@ _UNIFORM_CU_CACHE: dict = {}
 
 
 _IDENTITY_SEQUENCE_ORDER_CACHE: dict = {}
+_DEVICE_SEQUENCE_ORDER_CACHE: dict = {}
+
+
+def _stream_pointer(stream) -> int:
+    value = getattr(stream, "value", stream)
+    return int(value or 0)
+
+
+def _device_sequence_order_buffer(num_sequences: int, device, stream) -> torch.Tensor:
+    """Reusable per-stream output for device-side packed sequence sorting."""
+
+    key = (str(device), _stream_pointer(stream), int(num_sequences))
+    order = _DEVICE_SEQUENCE_ORDER_CACHE.get(key)
+    if order is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "KDA device sequence order must be warmed before CUDA graph capture"
+            )
+        order = torch.empty(num_sequences, dtype=torch.int32, device=device)
+        _DEVICE_SEQUENCE_ORDER_CACHE[key] = order
+    return order
 
 
 def _identity_sequence_order(num_sequences: int, device) -> torch.Tensor:
@@ -9726,9 +9927,10 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
 
     Runtime ABI: (q, k, v, raw_gate, a_log, dt_bias, beta, cu_seqlens,
     initial_state, out, final_state, workspace, stream_a, scale, ..., seq_order)
-    — for packed engine calls, ``seq_order=None`` builds and caches an eager LPT
-    order; fixed and decomp calls retain the original sequence order. An explicit
-    packed CUDA int32 permutation overrides either default. The remaining
+    — packed engine calls with ``seq_order=None`` generate an LPT order on the
+    device; fixed and decomp calls retain the original sequence order unless a
+    wrapper requests device-generated metadata. An explicit packed CUDA int32
+    permutation overrides the implicit engine order. The remaining
     positional ABI is
     the reference host ABI (stream_a == the reference `stream`, scale in the same
     position) plus the `workspace` operand.  Decomp always runs prep-first on
@@ -9748,6 +9950,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         spec["has_state_out"],
         spec["has_state_ckpt"],
         spec["has_state_indices"],
+        spec.get("has_checkpoint_state_indices", False),
     )
 
     def call(
@@ -9771,8 +9974,12 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         seq_order=None,
         planned_cu_chunks=None,
         planned_total_chunks=None,
+        generate_planned_metadata=False,
         state_indices=None,
+        checkpoint_state_indices=None,
     ):
+        if checkpoint_state_indices is not None and state_ckpt is None:
+            raise ValueError("checkpoint_state_indices requires state_ckpt")
         # The state specialization is DERIVED from which state tensors the call
         # actually passes (initial/final/checkpoint present or None); if it
         # differs from this build, transparently delegate to the matching one
@@ -9782,6 +9989,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             final_state is not None,
             state_ckpt is not None,
             state_indices is not None,
+            checkpoint_state_indices is not None,
         )
         if want != built_states:
             sibling = compile(
@@ -9794,6 +10002,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 has_state_out=want[1],
                 has_state_ckpt=want[2],
                 has_state_indices=want[3],
+                has_checkpoint_state_indices=want[4],
                 mode=spec["mode"],
             )
             return sibling(
@@ -9814,10 +10023,12 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 state_indices=state_indices,
                 state_ckpt=state_ckpt,
                 checkpoint_cu_starts=checkpoint_cu_starts,
+                checkpoint_state_indices=checkpoint_state_indices,
                 ckpt_interval=ckpt_interval,
                 seq_order=seq_order,
                 planned_cu_chunks=planned_cu_chunks,
                 planned_total_chunks=planned_total_chunks,
+                generate_planned_metadata=generate_planned_metadata,
             )
         # One stream.  There used to be an optional `stream_b` that opted into a
         # co-resident k1/k2 overlap; it was removed because the flag-ring it
@@ -9859,20 +10070,27 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 "state_indices requires initial_state and must be a contiguous "
                 "CUDA int32 tensor with one entry per sequence"
             )
+        if checkpoint_state_indices is not None and (
+            state_ckpt is None
+            or checkpoint_state_indices.device != device
+            or checkpoint_state_indices.dtype != torch.int32
+            or checkpoint_state_indices.ndim != 1
+            or not checkpoint_state_indices.is_contiguous()
+        ):
+            raise ValueError(
+                "checkpoint_state_indices requires state_ckpt and must be a "
+                "contiguous CUDA int32 tensor"
+            )
         key = (n_seq, str(device), heads, compile_mode)
         kind = decisions.get(key)
         if kind is None:
             kind = _route_for_workspace(n_seq, heads, device, compile_mode or "auto")
             decisions[key] = kind
+        generate_seq_order = bool(generate_planned_metadata)
         if seq_order is None:
             if packed_layout and kind == "engine":
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "packed CuTe DSL engine CUDA Graph capture requires "
-                        "an explicit sequence plan; use "
-                        "RecurrentKDAPrefillWrapper.plan() before capture"
-                    )
-                seq_order = _lpt_sequence_order(cu_seqlens)
+                generate_seq_order = True
+                seq_order = _device_sequence_order_buffer(n_seq, device, stream_a)
             else:
                 seq_order = _identity_sequence_order(n_seq, device)
         elif (
@@ -9892,6 +10110,11 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         if (planned_cu_chunks is None) != (planned_total_chunks is None):
             raise ValueError(
                 "planned_cu_chunks and planned_total_chunks must be provided together"
+            )
+        if generate_planned_metadata and not has_planned_chunks:
+            raise ValueError(
+                "device-generated chunk metadata requires planned_cu_chunks and "
+                "planned_total_chunks capacity"
             )
         cu_list = None
         if (kind == "decomp" and not has_planned_chunks) or (
@@ -9922,7 +10145,10 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 offsets, total = [0], 0
                 for i in range(n_seq):
                     seq_len = cu_list[i + 1] - cu_list[i]
-                    total += (seq_len + ckpt_interval - 1) // ckpt_interval
+                    if checkpoint_state_indices is None:
+                        total += (seq_len + ckpt_interval - 1) // ckpt_interval
+                    else:
+                        total += seq_len // ckpt_interval
                     offsets.append(total)
                 cu_ckpts_arg = torch.tensor(offsets, dtype=torch.int64, device=device)
             else:
@@ -9969,8 +10195,10 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 beta,
                 cu_seqlens,
                 seq_order,
+                int(generate_seq_order),
                 state_indices,
                 cuc,
+                0,  # engine does not consume a chunk prefix
                 kd,
                 qd,
                 wt,
@@ -9988,6 +10216,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 scale,
                 state_ckpt,
                 cu_ckpts_arg,
+                checkpoint_state_indices,
             )
             return
 
@@ -10039,8 +10268,10 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             beta,
             cu_seqlens,
             seq_order,
+            int(generate_seq_order),
             state_indices,
             plan["cu_chunks"],
+            int(generate_planned_metadata),
             ws["kd"],
             ws["qd"],
             ws["w"],
@@ -10058,6 +10289,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             scale,
             state_ckpt,
             cu_ckpts_arg,
+            checkpoint_state_indices,
         )
 
     def _ws_size(cu_seqlens, heads, mode=None, *, batch=None, seqlen=None):
@@ -10093,6 +10325,7 @@ def compile(  # noqa: A001
     has_state_out: bool = True,
     has_state_ckpt: bool = False,
     has_state_indices: bool = False,
+    has_checkpoint_state_indices: bool = False,
     mode=None,
 ) -> CompiledKDA:
     """Compile KDA; the returned callable is the single host entry.
@@ -10116,6 +10349,8 @@ def compile(  # noqa: A001
         raise ValueError(f"Unsupported dtype: {dtype}")
     if state_dtype not in (cutlass.BFloat16, cutlass.Float32):
         raise ValueError(f"Unsupported state dtype: {state_dtype}")
+    if has_checkpoint_state_indices and not has_state_ckpt:
+        raise ValueError("checkpoint state indices require checkpoint state output")
     validate_gate_dtype(gate_dtype)
     if mode == "auto":
         mode = None
@@ -10123,13 +10358,14 @@ def compile(  # noqa: A001
         raise ValueError(f"Unknown mode: {mode}")
     gate_scale_log2 = gate_lower_bound * LOG2_E
 
-    fakes, fckpt, fcuk = _unified_fakes(
+    fakes, fckpt, fcuk, fcheckpoint_state_indices = _unified_fakes(
         dtype,
         state_dtype,
         has_state_in,
         has_state_out,
         has_state_ckpt,
         has_state_indices,
+        has_checkpoint_state_indices,
         gate_dtype,
     )
     unified = cute.compile(
@@ -10144,6 +10380,7 @@ def compile(  # noqa: A001
         DEFAULT_SCALE,
         fckpt,
         fcuk,
+        fcheckpoint_state_indices,
         safe_gate,
         gate_scale_log2,
         THREADS_PER_CTA,
@@ -10163,6 +10400,7 @@ def compile(  # noqa: A001
             has_state_out=has_state_out,
             has_state_ckpt=has_state_ckpt,
             has_state_indices=has_state_indices,
+            has_checkpoint_state_indices=has_checkpoint_state_indices,
             mode=mode,
         ),
     )
@@ -10178,6 +10416,7 @@ def compile(  # noqa: A001
             has_state_out,
             has_state_ckpt,
             has_state_indices,
+            has_checkpoint_state_indices,
             gate_dtype,
         )
     return fn
@@ -10191,6 +10430,7 @@ def _eager_module_load(
     has_state_out: bool,
     has_state_ckpt: bool = False,
     has_state_indices: bool = False,
+    has_checkpoint_state_indices: bool = False,
     gate_dtype: type = cutlass.BFloat16,
 ) -> None:
     """One launch to make the device module resident so no real call lazy-loads.
@@ -10257,6 +10497,11 @@ def _eager_module_load(
                 else None
             ),
             ckpt_interval=(BT if has_state_ckpt else 0),
+            checkpoint_state_indices=(
+                torch.arange(64, dtype=torch.int32, device="cuda")
+                if has_checkpoint_state_indices
+                else None
+            ),
         )
         torch.cuda.synchronize()
     except Exception:  # noqa: BLE001 — best-effort module preload; never fatal

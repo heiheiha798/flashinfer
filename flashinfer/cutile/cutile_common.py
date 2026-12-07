@@ -6,8 +6,8 @@
 
 This module intentionally has *no* ``cuda.tile`` imports so it stays
 importable on environments where the cuTile compile chain isn't present
-(e.g. ``flashinfer-ci-cu126/cu128/cu129`` docker images, which target CUDA
-12.x ecosystems and don't ship the ``nvidia-cuda-tileiras`` cu13 toolchain).
+(e.g. CUDA 12 CI images, which intentionally don't ship the
+``nvidia-cuda-tileiras`` compile toolchain).
 Callers — including pytest skip-guards — can use
 :func:`is_cuda_tile_available` to gate ``backend="cutile"`` paths without
 triggering a hard ``ImportError`` at module import time.
@@ -87,7 +87,7 @@ def _tileiras_supports_arch(tileiras_path: str, sm_arch: str) -> bool:
         return True  # assume supported if we can't check
 
 
-def is_cuda_tile_available() -> bool:
+def is_cuda_tile_available(device=None) -> bool:
     """Return True iff cuTile kernels can actually JIT-compile in this env.
 
     A working cuTile setup requires *both*:
@@ -102,8 +102,8 @@ def is_cuda_tile_available() -> bool:
        b. As ``tileiras`` on ``PATH``.
        c. As ``${CUDA_HOME:-/usr/local/cuda}/bin/tileiras`` (system CTK 13.1+).
 
-    Also verifies that the installed tileiras binary supports the current GPU's
-    SM architecture (e.g. ``sm_90`` for Hopper).  Some cuda-tile wheel builds
+    Also verifies that the installed tileiras binary supports the requested GPU's
+    SM architecture (the current GPU when ``device`` is omitted). Some cuda-tile wheel builds
     (e.g. the cu13 toolchain shipped with ``9.9.99.dev*``) do not include SM90
     support even though the Python API lists it as a valid target; calling
     ``compile_cubin`` with ``--gpu-name sm_90`` would crash mid-autotune with a
@@ -121,20 +121,40 @@ def is_cuda_tile_available() -> bool:
     has no ``pip`` module to call). On cu12x CI images that don't pre-install
     tileiras, this skip-guard prevents cuTile tests from crashing mid-JIT.
     """
-    if importlib.util.find_spec("cuda.tile.tune") is None:
+    # find_spec imports parent packages for a dotted name. The optional
+    # cuda.tile package can itself be absent in an otherwise valid install.
+    try:
+        if importlib.util.find_spec("cuda.tile.tune") is None:
+            return False
+    except ModuleNotFoundError:
         return False
 
     tileiras_path = _find_tileiras_binary()
     if tileiras_path is None:
         return False
 
-    # Check that the installed tileiras supports the current GPU's SM arch.
+    # Check that the installed tileiras supports the requested GPU's SM arch.
     # Some toolchain builds omit certain architectures (e.g. cu13 drops sm_90).
     try:
         import torch
 
         if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability()
+            if torch.cuda.is_initialized():
+                major, minor = torch.cuda.get_device_capability(device)
+            else:
+                # torch.cuda.get_device_capability would create a CUDA context
+                # here (#4889); NVML reports the same capability without one.
+                from ..compilation_context import get_visible_device_capabilities
+
+                if isinstance(device, str):
+                    device = torch.device(device)
+                idx = (
+                    device.index if isinstance(device, torch.device) else device
+                ) or 0
+                caps = get_visible_device_capabilities()
+                if idx >= len(caps):
+                    return False
+                major, minor = caps[idx]
             sm_arch = f"sm_{major}{minor}"
             if not _tileiras_supports_arch(tileiras_path, sm_arch):
                 return False
