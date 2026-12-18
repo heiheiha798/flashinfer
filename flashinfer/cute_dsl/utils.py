@@ -17,8 +17,6 @@ limitations under the License.
 import contextlib
 import ctypes
 import functools
-import os
-import importlib.util
 import warnings
 from typing import Optional, Tuple, Union
 
@@ -30,162 +28,66 @@ from cutlass._mlir import ir
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 
+from .availability import (  # noqa: F401
+    cute_dsl_compile_arch,
+    is_cute_dsl_arch_supported,
+    is_cute_dsl_available,
+    is_cute_dsl_experimental_available,
+    is_rubin_cute_dsl_available,
+    require_cute_dsl_arch,
+)
+
 if not hasattr(cute.nvgpu, "OperandMajorMode"):
     with contextlib.suppress(AttributeError):
         cute.nvgpu.OperandMajorMode = cute.nvgpu.tcgen05.OperandMajorMode
 
 
+def _primitives():
+    """``cutlass.experimental.primitives``, imported when a kernel first needs it.
+
+    The namespace exists from CuTe DSL 4.7; importing it here instead of at
+    module scope keeps ``flashinfer.cute_dsl`` importable on an older DSL.
+    """
+    try:
+        import cutlass.experimental.primitives as prims
+    except ImportError as e:
+        raise RuntimeError(
+            "mbarrier_wait_acquire_cluster needs CuTe DSL 4.7 or newer"
+        ) from e
+    return prims
+
+
+def _try_wait_parity_relaxed_cluster(mbar_ptr, phase):
+    prims = _primitives()
+    return prims.mbarrier_try_wait_parity(
+        mbar_ptr,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    )
+
+
+def _fence_acquire_sync_restrict():
+    prims = _primitives()
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: cutlass.Int32) -> None:
+    """Wait at cluster scope on a barrier that a peer CTA's ``st.async`` completes.
+
+    A relaxed cluster-scope wait followed by an acquire fence restricted to
+    ``shared::cluster``: the acquire pattern of the PTX memory model without the
+    L1 invalidation an ``.acquire.cluster`` wait would cost.
+    """
+    while not _try_wait_parity_relaxed_cluster(mbar_ptr, phase):
+        pass
+    _fence_acquire_sync_restrict()
+
+
 def ceil_div(a: int, b: int) -> int:
     """Ceiling division."""
     return (a + b - 1) // b
-
-
-def is_cute_dsl_available() -> bool:
-    r"""Return ``True`` when the optional CuTe DSL stack is importable.
-
-    Probes for ``cutlass`` and ``cutlass.cute`` via :func:`importlib.util.find_spec`.
-    Used by higher-level wrappers to decide whether to dispatch to a CuTe-DSL
-    backend (e.g. :func:`flashinfer.quantization.mxfp4_quantize`,
-    :class:`flashinfer.cute_dsl.attention.wrappers.BatchDecodeCuteDSLWrapper`)
-    or fall back to a plain-CUDA implementation.
-
-    Returns
-    -------
-    bool
-        ``True`` if both ``cutlass`` and ``cutlass.cute`` are importable in the
-        current Python environment.
-    """
-    return (
-        importlib.util.find_spec("cutlass") is not None
-        and importlib.util.find_spec("cutlass.cute") is not None
-    )
-
-
-@functools.cache
-def is_rubin_cute_dsl_available() -> bool:
-    r"""Return ``True`` when the installed CuTe DSL exposes the Rubin (SM107) API.
-
-    The SM107 kernels are built on ``cutlass.utils.rubin_helpers``, which is only
-    present from CuTe DSL 4.8 onwards. FlashInfer continues to support older DSL
-    releases, so those kernels are imported lazily and this probe decides whether
-    they are offered at all: on an older DSL the rest of the package still works
-    and only the SM107 CuTe DSL paths are unavailable.
-
-    Returns
-    -------
-    bool
-        ``True`` if ``cutlass.utils.rubin_helpers`` is importable.
-    """
-    return (
-        is_cute_dsl_available()
-        and importlib.util.find_spec("cutlass.utils.rubin_helpers") is not None
-    )
-
-
-@functools.cache
-def is_cute_dsl_arch_supported(
-    major: int, minor: int, native_only: bool = False
-) -> bool:
-    r"""Return ``True`` when the installed CuTe DSL can target compute
-    capability ``(major, minor)``.
-
-    :func:`is_cute_dsl_available` only checks that the package is importable;
-    the installed DSL may still lack the *device's* architecture (its
-    ``cutlass.base_dsl.arch.Arch`` enum resolves names like ``sm_107a`` and
-    raises ``KeyError`` for unknown members — e.g. a DSL release that
-    predates the device). Dispatchers must consult this before selecting a
-    CuTe-DSL backend so unsupported devices get a clean fallback/skip instead
-    of a ``KeyError`` from deep inside kernel compilation.
-
-    When the device's own architecture is missing but the DSL has the
-    family-conditional target for its major line (e.g. ``sm_100f`` for an
-    sm_107 device), kernels restricted to family-portable features still
-    compile and run correctly; this probe then pins the DSL's default target
-    via the ``CUTE_DSL_ARCH`` environment variable and reports the arch
-    supported. Pass ``native_only=True`` for kernels that require
-    architecture-specific instructions (e.g. block-scaled ``tcgen05.mma``
-    kinds, which the DSL only accepts for ``sm_100a``/``sm_103a`` targets).
-    """
-    if not is_cute_dsl_available():
-        return False
-    try:
-        from cutlass.base_dsl.arch import Arch
-
-        for name in (f"sm_{major}{minor}a", f"sm_{major}{minor}"):
-            try:
-                Arch[name]
-                return True
-            except KeyError:
-                continue
-        if native_only:
-            return False
-        family = _family_fallback_arch(major, minor)
-        if family is not None:
-            # The device's native arch is absent, but the DSL has the
-            # family-conditional target (e.g. ``sm_100f`` for an sm_107
-            # device); family-portable kernels compile and run correctly
-            # when the DSL targets it. Ground truth is the target the DSL
-            # captured at first ``cutlass`` import (from ``CUTE_DSL_ARCH``),
-            # not ``os.environ`` now: an env var set after that import does
-            # not retarget the DSL, so checking the environment here would
-            # report supported while ``cute.compile`` still fails.
-            target = _dsl_captured_arch()
-            if target is None:
-                # Internal API unavailable: fall back to the env-var proxy.
-                target = os.environ.get("CUTE_DSL_ARCH", "")
-            if target.replace("_", "").lower() == family.replace("_", "").lower():
-                return True
-        return False
-    except Exception:
-        # Arch module layout changed or import failed: fall back to
-        # "package available" semantics rather than disabling the backend.
-        return True
-
-
-def _family_fallback_arch(major: int, minor: int) -> Optional[str]:
-    r"""Return the DSL's family-conditional target covering ``(major,
-    minor)`` (e.g. ``"sm_100f"`` for an sm_107 device), or ``None``."""
-    try:
-        from cutlass.base_dsl.arch import Arch
-
-        name = f"sm_{major}0f"
-        Arch[name]
-        return name
-    except Exception:
-        return None
-
-
-def _dsl_captured_arch() -> Optional[str]:
-    r"""Return the compile target the DSL captured when ``cutlass`` was first
-    imported (e.g. ``"sm_100f"`` when ``CUTE_DSL_ARCH`` was exported before
-    the process started), or ``None`` if the internal API is unavailable."""
-    try:
-        from cutlass.cutlass_dsl import CuTeDSL
-
-        return str(CuTeDSL._get_dsl().envar.arch)
-    except Exception:
-        return None
-
-
-def require_cute_dsl_arch(device, native_only: bool = False) -> None:
-    r"""Raise :class:`NotImplementedError` when the installed CuTe DSL cannot
-    target ``device``'s architecture (see :func:`is_cute_dsl_arch_supported`)."""
-    import torch
-
-    major, minor = torch.cuda.get_device_capability(device)
-    if not is_cute_dsl_arch_supported(major, minor, native_only=native_only):
-        hint = ""
-        if not native_only:
-            family = _family_fallback_arch(major, minor)
-            if family is not None:
-                hint = (
-                    f"; family-portable CuTe-DSL kernels can run on this device "
-                    f"when CUTE_DSL_ARCH={family} is exported in the environment "
-                    f"before the process starts (see the release notes)"
-                )
-        raise NotImplementedError(
-            f"the installed CuTe DSL does not support sm_{major}{minor} on this device{hint}"
-        )
 
 
 def get_cutlass_dtype(dtype: str) -> cutlass.dtype:
@@ -308,53 +210,98 @@ def _ensure_user_env():
         os.environ["USER"] = str(os.getuid())
 
 
-# Cache for HardwareInfo - it's expensive to create on every call
-_hardware_info_cache: "cutlass.utils.HardwareInfo | None" = None
-
-
-def get_hardware_info() -> "cutlass.utils.HardwareInfo":
-    """Get cached HardwareInfo singleton.
-
-    HardwareInfo queries CUDA device capabilities, which can be expensive.
-    This function caches the singleton to avoid repeated queries.
-    """
-    global _hardware_info_cache
-    if _hardware_info_cache is None:
-        _hardware_info_cache = cutlass.utils.HardwareInfo()
-    return _hardware_info_cache
+def _resolve_cuda_device_index(
+    device: Optional[Union[torch.device, int, str]],
+) -> int:
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device
+    if isinstance(device, str):
+        device = torch.device(device)
+    if isinstance(device, torch.device) and device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
 
 
 @functools.cache
-def get_max_active_clusters(cluster_size: int) -> int:
-    """Get max active clusters for a given cluster size (cached).
+def _get_hardware_info_for_device(device_idx: int) -> "cutlass.utils.HardwareInfo":
+    if torch.cuda.is_available():
+        with torch.cuda.device(device_idx):
+            return cutlass.utils.HardwareInfo(device_id=device_idx)
+    return cutlass.utils.HardwareInfo(device_id=device_idx)
 
-    Args:
-        cluster_size: Product of cluster_shape_mn dimensions.
 
-    Returns:
-        Maximum number of active clusters supported by hardware.
+def get_hardware_info(
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> "cutlass.utils.HardwareInfo":
+    """Get cached HardwareInfo for a CUDA device (defaults to current device).
+
+    HardwareInfo queries CUDA device capabilities, which can be expensive.
+    This function caches one instance per device index to avoid repeated queries.
     """
+    return _get_hardware_info_for_device(_resolve_cuda_device_index(device))
+
+
+@functools.cache
+def _get_max_active_clusters_for_device(device_idx: int, cluster_size: int) -> int:
     try:
-        return get_hardware_info().get_max_active_clusters(cluster_size)
+        # HardwareInfo reads attributes of device_id and loads its probe kernel
+        # in the current context, so both must target the same device.
+        if torch.cuda.is_available():
+            with torch.cuda.device(device_idx):
+                return get_hardware_info(device_idx).get_max_active_clusters(
+                    cluster_size
+                )
+        return get_hardware_info(device_idx).get_max_active_clusters(cluster_size)
     except Exception as exc:
         # nvidia_cutlass_dsl's hardware probe (cuKernelGetFunction) can fail
         # in spawned subprocesses (e.g. vLLM EngineCore) when the CUDA driver
         # API context is not current at first use, even if the PyTorch CUDA
-        # runtime is initialised. Fall back to the GPU's physical SM count,
-        # which is a safe upper bound: callers that clamp to sm_count (such
-        # as the SM120 MoE dispatch's ``min(get_max_active_clusters(1),
-        # sm_count)``) are unaffected; other callers under-parallelize
-        # slightly when per-CTA resources allow more than one cluster per
-        # SM, but never over-request (which could deadlock a resident grid).
+        # runtime is initialised. Fall back to the GPU's physical SM count
+        # divided by cluster_size, which is a safe upper bound that never
+        # over-requests (which could deadlock a resident grid).
         warnings.warn(
             f"cutlass.get_max_active_clusters failed "
-            f"({type(exc).__name__}: {exc}); falling back to sm_count. "
-            f"This can happen in spawned subprocesses where the CUDA driver "
-            f"API context is not current.",
+            f"({type(exc).__name__}: {exc}); falling back to "
+            f"sm_count // cluster_size. This can happen in spawned "
+            f"subprocesses where the CUDA driver API context is not current.",
             RuntimeWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
-        return get_num_sm(torch.device("cuda"))
+        return get_num_sm(torch.device("cuda", device_idx)) // max(cluster_size, 1)
+
+
+def get_max_active_clusters(
+    cluster_size: int,
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> int:
+    """Get max active clusters for a given cluster size and CUDA device (cached).
+
+    Args:
+        cluster_size: Product of cluster_shape_mn dimensions.
+        device: CUDA device or device index. Defaults to the current CUDA device.
+
+    Returns:
+        Maximum number of active clusters supported by hardware on ``device``.
+    """
+    return _get_max_active_clusters_for_device(
+        _resolve_cuda_device_index(device), cluster_size
+    )
+
+
+def get_budgeted_max_active_clusters(cluster_size: int, budget: Optional[int]) -> int:
+    """:func:`get_max_active_clusters`, capped by an SM budget (None: no cap).
+
+    Callers pass the budget they read once for the whole kernel lookup, so the
+    cache key and the grid size cannot see two different budgets.
+    """
+    clusters = get_max_active_clusters(cluster_size)
+    if budget is None:
+        return clusters
+    if budget < cluster_size:
+        raise ValueError(
+            f"SM budget {budget} is smaller than one {cluster_size}-CTA cluster"
+        )
+    return min(clusters, budget // cluster_size)
 
 
 # WAR for CuTeDSL make_ptr implementation for flashinfer
@@ -400,6 +347,11 @@ class _Pointer(Pointer):
         assert int(self._pointer) % self._assumed_align == 0, (
             f"pointer must be {self._assumed_align} bytes aligned"
         )
+
+    @property
+    def address(self) -> int:
+        """Device address for a TVM-FFI launch after alignment validation."""
+        return self._pointer
 
     def size_in_bytes(self) -> int:
         return ctypes.sizeof(ctypes.c_void_p(int(self._pointer)))
@@ -579,6 +531,47 @@ def convert_sf_to_mma_layout(
     sf_6d = sf_6d.permute(3, 4, 1, 5, 2, 0)
 
     return sf_6d  # Return strided view, NOT contiguous
+
+
+def convert_row_major_sf_to_mma_layout(
+    sf: torch.Tensor,
+    m: int,
+    k: int,
+    num_groups: int = 1,
+    sf_vec_size: int = 32,
+) -> torch.Tensor:
+    """Convert row-major (unswizzled) block scales to the 6D MMA layout.
+
+    Checkpoints store block scales row-major, one ``uint8`` (E8M0) per
+    ``sf_vec_size`` elements along K, e.g. ``[num_groups, m, k // sf_vec_size]`` for
+    stacked expert weights. This swizzles them (``block_scale_interleave``) and
+    returns the same view as :func:`convert_sf_to_mma_layout`, so it matches
+    ``mxfp8_quantize(..., is_sf_swizzled_layout=True)`` followed by that function.
+
+    Args:
+        sf: ``uint8`` (or ``float8_e8m0fnu``) scales of shape
+            ``(num_groups, m, ceil(k / sf_vec_size))``, or ``(m, ceil(k / sf_vec_size))``
+            when ``num_groups == 1``.
+        m: Rows of the quantized matrix.
+        k: Columns (the quantized dimension) of the matrix before block scaling.
+        num_groups: Number of stacked matrices (e.g. experts).
+        sf_vec_size: Elements per scale (32 for MXFP8).
+
+    Returns:
+        Scales in the 6D MMA layout ``(32, 4, m_tiles, 4, k_tiles, num_groups)``.
+    """
+    from ..quantization.fp4_quantization import block_scale_interleave
+
+    sf_k = ceil_div(k, sf_vec_size)
+    if sf.dtype != torch.uint8:
+        sf = sf.view(torch.uint8)
+    if tuple(sf.shape) not in ((num_groups, m, sf_k), (m, sf_k)):
+        raise ValueError(
+            f"Row-major scales must have shape ({num_groups}, {m}, {sf_k}), "
+            f"got {tuple(sf.shape)}"
+        )
+    swizzled = block_scale_interleave(sf.reshape(num_groups, m, sf_k).contiguous())
+    return convert_sf_to_mma_layout(swizzled, m, k, num_groups, sf_vec_size)
 
 
 def convert_sf_from_mma_layout(

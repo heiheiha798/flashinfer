@@ -18,21 +18,61 @@ This module keeps its FlashInfer-facing validation, allocation, stream, and
 state semantics separate from the kernel source.
 """
 
+import contextlib
+import contextvars
 import math
-from typing import Optional
+from typing import Iterator, Optional
 
 import torch
 
+from .kda_host_offsets import register_cu_seqlens_cast
 from .kda_prefill import (
     RecurrentKDAPrefillWorkspace,
     _bind_workspace,
     _check_output_does_not_overlap_inputs,
     _identity_seq_order,
+    _supports_cute_beta_layout,
+    _supports_strided_qkv,
 )
 from .utils import get_compute_capability
 
-_SUPPORTED_COMPUTE_CAPABILITIES = {(10, 0), (10, 3)}
+_SUPPORTED_COMPUTE_CAPABILITIES = {(10, 0), (10, 3), (10, 7)}
 _HEAD_DIM = 128
+_CHUNK_SIZE = 16
+
+
+def _max_packed_chunks(total_tokens: int, num_sequences: int) -> int:
+    """Graph-static capacity for sum(ceil(sequence_length / 16))."""
+
+    nonempty_sequences = min(total_tokens, num_sequences)
+    return nonempty_sequences + (total_tokens - nonempty_sequences) // _CHUNK_SIZE
+
+
+def _is_cute_dsl_kda_runtime_available() -> bool:
+    """Whether the BT=16 kernel can be imported at all.
+
+    It is built on ``cutlass.experimental``, which needs CuTe DSL >= 4.7. The import
+    is guarded because a broken DSL install can fail on load.
+    """
+    try:
+        from .cute_dsl.availability import is_cute_dsl_experimental_available
+    except (ImportError, RuntimeError):
+        return False
+    return is_cute_dsl_experimental_available()
+
+
+def _is_cute_dsl_kda_prefill_dsl_too_old(q: torch.Tensor) -> bool:
+    """Whether this device wants the BT=16 kernel but the installed DSL lacks it.
+
+    Architecture-scoped so that devices served by another CuTe DSL prefill backend,
+    such as SM120, are not told to upgrade a DSL they do not need.
+    """
+    return (
+        isinstance(q, torch.Tensor)
+        and q.is_cuda
+        and get_compute_capability(q.device) in _SUPPORTED_COMPUTE_CAPABILITIES
+        and not _is_cute_dsl_kda_runtime_available()
+    )
 
 
 def _is_cute_dsl_kda_prefill_eligible(
@@ -60,8 +100,13 @@ def _is_cute_dsl_kda_prefill_eligible(
     state_checkpoints: Optional[torch.Tensor],
     checkpoint_cu_starts: Optional[torch.Tensor],
     checkpoint_every_n_tokens: int,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
+    allow_strided_beta: bool = False,
 ) -> bool:
-    """Return whether the call matches the ported BT=16 kernel contract."""
+    """Return whether the ported BT=16 kernel can serve this call.
+
+    Covers both the kernel contract and whether the installed CuTe DSL provides it.
+    """
 
     if not isinstance(q, torch.Tensor) or q.ndim != 4 or q.shape[1] <= 1:
         return False
@@ -89,30 +134,49 @@ def _is_cute_dsl_kda_prefill_eligible(
         not q.is_cuda
         or get_compute_capability(q.device) not in _SUPPORTED_COMPUTE_CAPABILITIES
         or q.dtype != torch.bfloat16
-        or not q.is_contiguous()
     ):
         return False
 
     batch_size, token_count, num_heads, head_dim = q.shape
     if batch_size <= 0 or token_count <= 1 or num_heads <= 0 or head_dim != _HEAD_DIM:
         return False
-    for tensor in (k, v, g):
+    if not _supports_strided_qkv(q):
+        return False
+    for tensor in (k, v):
         if (
             not isinstance(tensor, torch.Tensor)
             or tensor.device != q.device
             or tensor.dtype != torch.bfloat16
             or tensor.shape != q.shape
-            or not tensor.is_contiguous()
+            or not _supports_strided_qkv(tensor)
         ):
             return False
+    if (
+        not isinstance(g, torch.Tensor)
+        or g.device != q.device
+        or g.dtype != torch.bfloat16
+        or g.ndim != 4
+        or g.shape[0] != batch_size
+        or g.shape[1] < token_count
+        or tuple(g.shape[2:]) != (num_heads, head_dim)
+        or not g[:, :token_count].is_contiguous()
+    ):
+        return False
     if (
         not isinstance(beta, torch.Tensor)
         or beta.device != q.device
         or beta.dtype != torch.bfloat16
-        or beta.shape != (batch_size, token_count, num_heads)
-        or not beta.is_contiguous()
-        or beta.data_ptr() % 16 != 0
+        or beta.ndim != 3
+        or beta.shape[0] != batch_size
+        or beta.shape[1] < token_count
+        or beta.shape[2] != num_heads
     ):
+        return False
+    beta_view = beta[:, :token_count]
+    if beta_view.is_contiguous():
+        if beta.data_ptr() % 16 != 0:
+            return False
+    elif not allow_strided_beta or not _supports_cute_beta_layout(beta_view):
         return False
     if (
         not isinstance(A_log, torch.Tensor)
@@ -175,7 +239,7 @@ def _is_cute_dsl_kda_prefill_eligible(
         if (
             not isinstance(initial_state, torch.Tensor)
             or initial_state.device != q.device
-            or initial_state.dtype != torch.bfloat16
+            or initial_state.dtype not in (torch.bfloat16, torch.float32)
             or initial_state.ndim != 4
             or initial_state.shape[0] <= 0
             or tuple(initial_state.shape[1:]) != (num_heads, _HEAD_DIM, _HEAD_DIM)
@@ -205,14 +269,7 @@ def _is_cute_dsl_kda_prefill_eligible(
         return False
     if checkpoint_every_n_tokens:
         if (
-            not isinstance(state_checkpoints, torch.Tensor)
-            or state_checkpoints.device != q.device
-            or state_checkpoints.dtype != torch.bfloat16
-            or state_checkpoints.ndim != 4
-            or tuple(state_checkpoints.shape[1:]) != (num_heads, _HEAD_DIM, _HEAD_DIM)
-            or state_checkpoints.shape[0] > torch.iinfo(torch.int32).max
-            or not state_checkpoints.is_contiguous()
-            or not isinstance(checkpoint_cu_starts, torch.Tensor)
+            not isinstance(checkpoint_cu_starts, torch.Tensor)
             or checkpoint_cu_starts.device != q.device
             or checkpoint_cu_starts.dtype != torch.int64
             or checkpoint_cu_starts.ndim != 1
@@ -220,18 +277,71 @@ def _is_cute_dsl_kda_prefill_eligible(
             or not checkpoint_cu_starts.is_contiguous()
         ):
             return False
-    elif state_checkpoints is not None or checkpoint_cu_starts is not None:
+        if state_checkpoints is not None and (
+            not isinstance(state_checkpoints, torch.Tensor)
+            or state_checkpoints.device != q.device
+            or state_checkpoints.dtype not in (torch.bfloat16, torch.float32)
+            or state_checkpoints.ndim != 4
+            or tuple(state_checkpoints.shape[1:]) != (num_heads, _HEAD_DIM, _HEAD_DIM)
+            or state_checkpoints.shape[0] > torch.iinfo(torch.int32).max
+            or not state_checkpoints.is_contiguous()
+        ):
+            return False
+        if checkpoint_state_indices is not None and (
+            state_checkpoints is None
+            or not isinstance(checkpoint_state_indices, torch.Tensor)
+            or checkpoint_state_indices.device != q.device
+            or checkpoint_state_indices.dtype != torch.int32
+            or checkpoint_state_indices.ndim != 1
+            or not checkpoint_state_indices.is_contiguous()
+            or checkpoint_state_indices.numel() > torch.iinfo(torch.int32).max
+        ):
+            return False
+        if (
+            initial_state is not None
+            and state_checkpoints is not None
+            and state_checkpoints.dtype != initial_state.dtype
+        ):
+            return False
+    elif (
+        state_checkpoints is not None
+        or checkpoint_cu_starts is not None
+        or checkpoint_state_indices is not None
+    ):
         return False
-    return True
+    # Probed last so that calls rejected above reach Cake exactly as before.
+    return _is_cute_dsl_kda_runtime_available()
+
+
+# The two BT=16 routes ("decomp" and the persistent "engine") do not agree bitwise; the batch-invariant class pins one.
+_ROUTE_MODE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "flashinfer_kda_cute_route", default=None
+)
+
+
+@contextlib.contextmanager
+def force_route(mode: Optional[str]) -> Iterator[None]:
+    """Pin the CuTe-DSL KDA prefill to one route ("engine" or "decomp") for the calls inside the block (context-local)."""
+    if mode not in (None, "auto", "engine", "decomp"):
+        raise ValueError(f"unknown cute-dsl KDA route {mode!r}")
+    token = _ROUTE_MODE.set(None if mode == "auto" else mode)
+    try:
+        yield
+    finally:
+        _ROUTE_MODE.reset(token)
 
 
 def _get_compiled_cute_dsl_kda(
     *,
+    mode: Optional[str] = None,
     lower_bound: float,
+    state_dtype: torch.dtype,
     has_state_in: bool,
     has_state_out: bool,
     has_state_ckpt: bool,
     has_state_indices: bool,
+    has_checkpoint_state_indices: bool,
+    strided_beta: bool,
 ):
     # Keep the large CuTe DSL module lazy so normal Cake and decode imports do
     # not initialize its compilation stack.
@@ -239,9 +349,13 @@ def _get_compiled_cute_dsl_kda(
 
     from .kda_kernels.kda_chunked_bt16 import compile
 
+    cutlass_state_dtype = {
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float32: cutlass.Float32,
+    }[state_dtype]
     return compile(
         dtype=cutlass.BFloat16,
-        state_dtype=cutlass.BFloat16,
+        state_dtype=cutlass_state_dtype,
         gate_dtype=cutlass.BFloat16,
         safe_gate=True,
         gate_lower_bound=lower_bound,
@@ -249,7 +363,9 @@ def _get_compiled_cute_dsl_kda(
         has_state_out=has_state_out,
         has_state_ckpt=has_state_ckpt,
         has_state_indices=has_state_indices,
-        mode=None,
+        has_checkpoint_state_indices=has_checkpoint_state_indices,
+        mode=mode,
+        strided_beta=strided_beta,
     )
 
 
@@ -274,6 +390,7 @@ def _run_cute_dsl_kda_prefill(
     checkpoint_cu_starts: Optional[torch.Tensor],
     checkpoint_every_n_tokens: int,
     state_indices: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
 ) -> (
     tuple[torch.Tensor, Optional[torch.Tensor]]
     | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
@@ -297,7 +414,7 @@ def _run_cute_dsl_kda_prefill(
     else:
         out = output
     _check_output_does_not_overlap_inputs(
-        out,
+        output,
         q=q,
         k=k,
         v=v,
@@ -306,11 +423,40 @@ def _run_cute_dsl_kda_prefill(
         initial_state=initial_state,
     )
 
+    # SGLang may retain page-aligned padding in its gate and beta buffers.
+    # Narrow to Q's logical token extent with views before building TensorMaps.
+    token_count = q.shape[1]
+    g = g[:, :token_count]
+    beta = beta[:, :token_count]
+
     scale_value = _HEAD_DIM**-0.5 if scale is None else float(scale)
     if not math.isfinite(scale_value):
         raise ValueError(f"scale must be finite, got {scale_value}")
 
     num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.numel() - 1
+    state_dtype = (
+        initial_state.dtype
+        if initial_state is not None
+        else (
+            state_checkpoints.dtype if state_checkpoints is not None else torch.bfloat16
+        )
+    )
+    if checkpoint_every_n_tokens and state_checkpoints is None:
+        if capturing:
+            raise RuntimeError(
+                "CUDA graph capture requires preallocated state_checkpoints for "
+                "backend='cute-dsl'"
+            )
+        assert checkpoint_cu_starts is not None
+        checkpoint_count = int(checkpoint_cu_starts[-1].item())
+        state_checkpoints = torch.empty(
+            checkpoint_count,
+            q.shape[2],
+            _HEAD_DIM,
+            _HEAD_DIM,
+            dtype=state_dtype,
+            device=q.device,
+        )
     if seq_order is None and cu_seqlens is None:
         seq_order = _identity_seq_order(
             device=q.device,
@@ -329,7 +475,7 @@ def _run_cute_dsl_kda_prefill(
             q.shape[2],
             _HEAD_DIM,
             _HEAD_DIM,
-            dtype=torch.bfloat16,
+            dtype=state_dtype,
             device=q.device,
         )
     else:
@@ -341,25 +487,45 @@ def _run_cute_dsl_kda_prefill(
                 "packed backend='cute-dsl' prefill requires int64 cu_seqlens "
                 "during CUDA graph capture"
             )
+        source = cu_seqlens
         cu_seqlens = cu_seqlens.to(torch.int64)
+        register_cu_seqlens_cast(cu_seqlens, source)
 
+    route = _ROUTE_MODE.get()
     compiled = _get_compiled_cute_dsl_kda(
+        **({} if route is None else {"mode": route}),
         lower_bound=float(lower_bound),
+        state_dtype=state_dtype,
         has_state_in=initial_state is not None,
         has_state_out=final_state is not None,
         has_state_ckpt=state_checkpoints is not None,
         has_state_indices=state_indices is not None,
+        has_checkpoint_state_indices=checkpoint_state_indices is not None,
+        strided_beta=not beta.is_contiguous(),
     )
     planned_cu_chunks = (
         getattr(prefill_workspace, "_cute_dsl_cu_chunks", None)
         if prefill_workspace is not None
         else None
     )
+    generate_planned_metadata = bool(
+        getattr(prefill_workspace, "_cute_dsl_generate_planned_metadata", False)
+        if prefill_workspace is not None
+        else False
+    )
     planned_total_chunks = (
         getattr(prefill_workspace, "_cute_dsl_total_chunks", None)
         if prefill_workspace is not None
         else None
     )
+    if generate_planned_metadata:
+        if planned_cu_chunks is None:
+            raise RuntimeError("missing CuTe DSL device chunk-prefix buffer")
+        total_tokens = q.shape[0] * q.shape[1]
+        # Maximum sum(ceil(seq_len / 16)) for non-negative integer lengths
+        # summing to total_tokens. This graph-static capacity avoids reading the
+        # actual per-replay prefix offsets on the host.
+        planned_total_chunks = _max_packed_chunks(total_tokens, num_sequences)
     if (planned_cu_chunks is None) != (planned_total_chunks is None):
         raise RuntimeError("incomplete CuTe DSL chunk plan on prefill workspace")
     if planned_cu_chunks is not None:
@@ -397,6 +563,7 @@ def _run_cute_dsl_kda_prefill(
             checkpoint_kwargs = {
                 "state_ckpt": state_checkpoints,
                 "checkpoint_cu_starts": checkpoint_cu_starts,
+                "checkpoint_state_indices": checkpoint_state_indices,
                 "ckpt_interval": checkpoint_every_n_tokens,
             }
         compiled(
@@ -418,6 +585,7 @@ def _run_cute_dsl_kda_prefill(
             seq_order=seq_order,
             planned_cu_chunks=planned_cu_chunks,
             planned_total_chunks=planned_total_chunks,
+            generate_planned_metadata=generate_planned_metadata,
             **checkpoint_kwargs,
         )
 
@@ -459,6 +627,8 @@ def _run_cute_dsl_kda_prefill(
 
 
 __all__ = [
+    "_is_cute_dsl_kda_prefill_dsl_too_old",
     "_is_cute_dsl_kda_prefill_eligible",
+    "_is_cute_dsl_kda_runtime_available",
     "_run_cute_dsl_kda_prefill",
 ]

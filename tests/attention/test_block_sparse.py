@@ -14,17 +14,46 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import importlib.util
+import sys
+
 import numpy as np
 import pytest
-import scipy as sp
 import torch
-from tests.test_helpers.jit_utils import (
+
+try:
+    import scipy as sp
+
+    HAVE_SCIPY = True
+except ImportError:
+    sp = None
+    HAVE_SCIPY = False
+
+from tests.infra.test_helpers.parametrize import (
+    parametrize_product,
+    valid_pairwise_product_cases,
+)
+from tests.jit.test_helpers.jit_utils import (
     gen_decode_attention_modules,
     gen_prefill_attention_modules,
 )
 
 import flashinfer
-from flashinfer.utils import has_flashinfer_jit_cache
+from flashinfer.cutile.cutile_common import is_cuda_tile_available
+from flashinfer.utils import (
+    get_compute_capability,
+    has_flashinfer_jit_cache,
+    is_sm100a_supported,
+)
+
+_HAS_QUACK = importlib.util.find_spec("quack") is not None
+_QUACK_SKIP_REASON = (
+    "quack-kernels is unsupported on native Windows pending "
+    "https://github.com/Dao-AILab/quack/pull/216"
+    if sys.platform == "win32"
+    else "vsa_blackwell requires the quack package "
+    "(pip install --no-deps quack-kernels==0.6.4)"
+)
 
 
 @pytest.fixture(
@@ -32,6 +61,11 @@ from flashinfer.utils import has_flashinfer_jit_cache
     scope="module",
 )
 def warmup_jit():
+    if torch.cuda.is_available() and get_compute_capability(torch.device(0)) == (10, 7):
+        # SM107 does not run the vsa_blackwell backend. Let any supported
+        # backend compile lazily instead of building unrelated modules here.
+        yield
+        return
     flashinfer.jit.build_jit_specs(
         gen_decode_attention_modules(
             [torch.float16],  # q_dtypes
@@ -63,13 +97,17 @@ def bsr_attention_ref(
     indices,
     mask_data,
 ):
+    """Dense reference for block-sparse attention, built from the BSR mask."""
     M = q.shape[0]
     N = k.shape[0]
-    bsr = sp.sparse.bsr_matrix(
-        (mask_data.cpu().numpy(), indices.cpu().numpy(), indptr.cpu().numpy()),
-        shape=(M, N),
-    )
-    dense_mask = torch.tensor(bsr.toarray(), dtype=bool, device=q.device)
+    if HAVE_SCIPY:
+        bsr = sp.sparse.bsr_matrix(
+            (mask_data.cpu().numpy(), indices.cpu().numpy(), indptr.cpu().numpy()),
+            shape=(M, N),
+        )
+        dense_mask = torch.tensor(bsr.toarray(), dtype=bool, device=q.device)
+    else:
+        dense_mask = _bsr_to_dense_torch(indptr, indices, mask_data, M, N).to(q.device)
     o = flashinfer.prefill.single_prefill_with_kv_cache(q, k, v, custom_mask=dense_mask)
     return o
 
@@ -80,29 +118,94 @@ def set_seed(seed: int = 42):
     np.random.seed(seed)
 
 
-@pytest.mark.parametrize("R", [1, 4, 16])
-@pytest.mark.parametrize("C", [1, 4, 16])
-@pytest.mark.parametrize("M", [64, 128, 256])
-@pytest.mark.parametrize("N", [64, 128, 256])
-@pytest.mark.parametrize("num_qo_heads", [1, 4, 16])
-@pytest.mark.parametrize("num_kv_heads", [1, 4, 16])
-@pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("mask_inside_block", [True, False])
-def test_block_sparse_attention(
-    R, C, M, N, num_qo_heads, num_kv_heads, head_dim, mask_inside_block
+def _bsr_to_dense_torch(
+    indptr: "torch.Tensor",
+    indices: "torch.Tensor",
+    mask_data: "torch.Tensor",
+    M: int,
+    N: int,
+) -> "torch.Tensor":
+    """Convert BSR format to dense boolean mask without scipy."""
+    R = mask_data.shape[1]
+    C = mask_data.shape[2]
+    device = mask_data.device
+    dense = torch.zeros(M, N, dtype=torch.bool, device=device)
+    n_block_rows = indptr.numel() - 1
+    for br in range(n_block_rows):
+        for ki in range(indptr[br].item(), indptr[br + 1].item()):
+            bc = indices[ki].item()
+            dense[br * R : (br + 1) * R, bc * C : (bc + 1) * C] = mask_data[ki]
+    return dense
+
+
+# Shared with test_block_sparse_cutile.py so both matrices use the same oracle.
+def _run_block_sparse_attention_case(
+    backend, R, C, M, N, num_qo_heads, num_kv_heads, head_dim, mask_inside_block
 ):
+    """Run one block-sparse backend case against the dense reference."""
     if num_qo_heads % num_kv_heads != 0:
         pytest.skip("num_qo_heads must be divisible by num_kv_heads")
+    if M % R != 0 or N % C != 0:
+        pytest.skip("BSR test dimensions require M % R == 0 and N % C == 0")
+
+    if backend == "vsa_blackwell":
+        if get_compute_capability(torch.device(0)) == (10, 7):
+            pytest.skip("vsa_blackwell supports SM100 and SM103, not SM107")
+        if not is_sm100a_supported(torch.device(0)):
+            pytest.skip("vsa_blackwell requires sm100a (Blackwell GPU)")
+        if torch.cuda.get_device_capability(0) == (10, 7):
+            pytest.skip("vsa_blackwell supports SM100/SM103, not SM107")
+        if R != 128 or C != 128:
+            pytest.skip("vsa_blackwell requires R == C == 128")
+        if M % 128 != 0 or N % 128 != 0:
+            pytest.skip("vsa_blackwell requires M and N divisible by 128")
+        if head_dim not in (64, 96, 128):
+            pytest.skip("vsa_blackwell requires head_dim in {64, 96, 128}")
+        if mask_inside_block:
+            pytest.skip(
+                "vsa_blackwell does not support per-element block masks (mask_inside_block=True)"
+            )
+        if sys.platform == "win32" or not _HAS_QUACK:
+            pytest.skip(_QUACK_SKIP_REASON)
+
+    if backend == "cutile":
+        if not is_cuda_tile_available():
+            pytest.skip("cuda-tile / tileiras compiler not available")
+        # cuTile block-sparse maps each block-row onto a paged prefill batch with
+        # page_size == C; it expresses sparsity at block granularity only.
+        if mask_inside_block:
+            pytest.skip(
+                "cuTile block-sparse does not support per-element intra-block masks."
+            )
+        if C < 16:
+            # The BSR column-block size C maps to the paged-KV page_size; the
+            # prefill autotune (_get_prefill_autotune_configs) only yields configs
+            # with BLOCK_N <= page_size, and the smallest BLOCK_N is 16, so C < 16
+            # leaves an empty search space.
+            pytest.skip("cuTile block-sparse requires C >= 16 (min prefill BLOCK_N).")
 
     set_seed(33)
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(33)
 
     MB = M // R
     NB = N // C
-    S = sp.sparse.random(MB, NB, density=0.25, random_state=rng).tocsr()
-    indptr = torch.from_numpy(S.indptr).to(0)
-    indices = torch.from_numpy(S.indices).to(0)
-    nnz = S.nnz
+    if HAVE_SCIPY:
+        S = sp.sparse.random(MB, NB, density=0.25, random_state=rng).tocsr()
+        indptr = torch.from_numpy(S.indptr).to(0)
+        indices = torch.from_numpy(S.indices).to(0)
+        nnz = S.nnz
+    else:
+        # Generate random sparse CSR pattern without scipy
+        sp_mask = torch.rand(MB, NB) < 0.25
+        indptr_list = [0]
+        indices_list = []
+        for br in range(MB):
+            cols = sp_mask[br].nonzero(as_tuple=True)[0].tolist()
+            indices_list.extend(cols)
+            indptr_list.append(len(indices_list))
+        indptr = torch.tensor(indptr_list, dtype=torch.int32, device=0)
+        indices = torch.tensor(indices_list, dtype=torch.int32, device=0)
+        nnz = len(indices_list)
     if mask_inside_block:
         data_mask = (torch.rand((nnz, R, C)) > 0.5).to(0)
     else:
@@ -114,7 +217,7 @@ def test_block_sparse_attention(
     o_ref = bsr_attention_ref(q, k, v, indptr, indices, data_mask)
     workspace_buffer = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=0)
     sparse_attention_wrapper = flashinfer.sparse.BlockSparseAttentionWrapper(
-        workspace_buffer
+        workspace_buffer, backend=backend
     )
 
     sparse_attention_wrapper.plan(
@@ -137,6 +240,66 @@ def test_block_sparse_attention(
     o_buffer = torch.empty_like(o)
     sparse_attention_wrapper.run(q, k, v, out=o_buffer)
     torch.testing.assert_close(o_ref, o_buffer, atol=1e-2, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "auto",
+        pytest.param(
+            "vsa_blackwell",
+            # Skip before the module-autouse JIT warmup fixture can run.
+            marks=pytest.mark.skipif(
+                sys.platform == "win32" or not _HAS_QUACK,
+                reason=_QUACK_SKIP_REASON,
+            ),
+        ),
+    ],
+)
+@parametrize_product(
+    {
+        "R": [1, 4, 16, 128],
+        "C": [1, 4, 16, 128],
+        "M": [64, 128, 256],
+        "N": [64, 128, 256],
+        "num_qo_heads": [1, 4, 16],
+        "num_kv_heads": [1, 4, 16],
+        "head_dim": [128, 256],
+        "mask_inside_block": [True, False],
+    },
+    regular=valid_pairwise_product_cases(
+        lambda row: row[2] % row[0] == 0
+        and row[3] % row[1] == 0
+        and row[4] % row[5] == 0,
+        required=[
+            # R * group_size < 4 without a mask plans the CUDA-core decode kernel.
+            (1, 1, 64, 64, 1, 1, 128, False),
+            (1, 16, 128, 256, 4, 4, 256, False),
+            # vsa_blackwell runs only for R == C == 128, head_dim 128, no mask;
+            # group size > 1 takes its pack_gqa path.
+            (128, 128, 256, 256, 4, 4, 128, False),
+            (128, 128, 128, 256, 16, 4, 128, False),
+            (128, 128, 256, 128, 16, 1, 128, False),
+            (128, 128, 128, 128, 16, 16, 128, False),
+            (128, 128, 128, 128, 1, 1, 128, False),
+        ],
+    ),
+)
+def test_block_sparse_attention(
+    backend, R, C, M, N, num_qo_heads, num_kv_heads, head_dim, mask_inside_block
+):
+    """Block-sparse attention must match the dense reference for each backend."""
+    _run_block_sparse_attention_case(
+        backend,
+        R,
+        C,
+        M,
+        N,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        mask_inside_block,
+    )
 
 
 def _ref_attention(
@@ -175,13 +338,18 @@ def _ref_attention(
     return o
 
 
-@pytest.mark.parametrize("num_qo_heads", [1, 4, 16])
-@pytest.mark.parametrize("num_kv_heads", [1, 4, 16])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("seq_len", [256, 4096, 8192])
-@pytest.mark.parametrize("num_blocks_row", [10, 20])
-@pytest.mark.parametrize("num_blocks_col", [50, 100])
-@pytest.mark.parametrize("block_density", [0.2, 0.7, 0.9])
+@parametrize_product(
+    {
+        "num_qo_heads": [1, 4, 16],
+        "num_kv_heads": [1, 4, 16],
+        "head_dim": [64, 128],
+        "seq_len": [256, 4096, 8192],
+        "num_blocks_row": [10, 20],
+        "num_blocks_col": [50, 100],
+        "block_density": [0.2, 0.7, 0.9],
+    },
+    regular=valid_pairwise_product_cases(lambda row: row[0] % row[1] == 0),
+)
 def test_variable_block_sparse_attention_wrapper(
     num_qo_heads: int,
     num_kv_heads: int,

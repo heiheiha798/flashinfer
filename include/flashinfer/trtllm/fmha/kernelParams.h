@@ -1,19 +1,18 @@
-/***************************************************************************************************
- * Copyright (c) 2011-2026, NVIDIA CORPORATION.  All rights reserved.
+/*
+ * Copyright (c) 2011-2026, NVIDIA CORPORATION. All rights reserved.
  *
- * Redistribution and use in source and binary forms, with or without modification, are not permit-
- * ted.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
  *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
- * FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL NVIDIA CORPORATION BE LIABLE
- * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
- * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
- * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
- * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
- **************************************************************************************************/
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 #pragma once
 
 #ifdef _WIN32
@@ -79,12 +78,11 @@ struct KernelParams {
   int64_t const* ptrCustomMaskOffsets;
   // The debug output matrix O
   float* ptrDebugO;
-  // DSv4 inverse-RoPE + FP8 quant fusion metadata and output scale tensor, only for epilogue
-  // fusion. Unused by FlashInfer but part of the kernel-side KernelParams ABI; the field order
-  // must stay in sync with the kernels or every later field is misread by the cubins.
+  // DSv4 inverse-RoPE + FP8 quant fusion metadata and output scale tensor. The field order must
+  // stay in sync with the kernels or every later field is misread by the cubins.
   float const* ptrDsv4InvRopeCosSinCache;
-  // Dsv4 output block-scaled tensor, only for epilogue fusion
-  float* ptrDsv4OScaleFp32;
+  // DSv4 output scales. RopeQuant cubins interpret this as packed UE8M0 bytes in INT32 storage.
+  float* ptrDsv4OScale;
   // The first sparseMask offsets in the Kv sequence dimension.
   int32_t const* ptrFirstSparseMaskOffsetsKv;
   // The counter for the multiCtasKv mode.
@@ -130,14 +128,19 @@ struct KernelParams {
   // The variable sparseMla topK lengths with shape of [numTokensQ].
   int32_t const* ptrSparseMlaTopKLens;
 
-  // The attention window size for sliding window attention.
-  int32_t mAttentionWindowSize;
+  // Sliding-window reaches excluding the current token. -1 means unbounded.
+  // setKernelParams() zeroes this struct and then assigns all four fields explicitly; do not rely
+  // on default member initializers here.
+  int32_t mLeftSlidingWindow;
+  int32_t mRightSlidingWindow;
+  // Inclusive VariableWindow bounds, one pair per packed Q token.
+  int32_t const* ptrVariableWindowTokenStarts;
+  int32_t const* ptrVariableWindowTokenEnds;
   // The batch size
   int32_t mBatchSize;
   // The chunked attention size in log2.
   int32_t mChunkedAttentionSizeLog2;
-  // Padded token dimension for the DSv4 fused FP32 scale layout. Unused by FlashInfer; kept for
-  // the KernelParams ABI (see the DSv4 pointer fields above).
+  // Padded token dimension for the DSv4 fused packed UE8M0 scale layout.
   int64_t mDsv4ScaleBufM;
   // The factor to add to the maximum value to increase the probability
   //   of skip correction during next iterations.
@@ -647,14 +650,17 @@ struct KernelParams {
       std::cerr << "Error: Failed to initialize the TMA descriptor due to " << err_str << std::endl;
       std::cerr << "tmaFormat: " << static_cast<int>(tmaDataFormat) << " dim: " << dim
                 << " gmem: " << gmemAddr << std::endl;
-      std::cerr << "Shape: " << shapes[0] << " " << shapes[1] << " " << shapes[2] << " "
-                << shapes[3] << " " << shapes[4] << std::endl;
-      std::cerr << "Stride: " << stridesInBytes[0] << " " << stridesInBytes[1] << " "
-                << stridesInBytes[2] << " " << stridesInBytes[3] << std::endl;
-      std::cerr << "tileShapes: " << tileShapes[0] << " " << tileShapes[1] << " " << tileShapes[2]
-                << " " << tileShapes[3] << " " << tileShapes[4] << std::endl;
-      std::cerr << "tileStrides: " << tileStrides[0] << " " << tileStrides[1] << " "
-                << tileStrides[2] << " " << tileStrides[3] << " " << tileStrides[4] << std::endl;
+      auto printVec = [](char const* label, auto const& vec, int32_t count) {
+        std::cerr << label << ":";
+        for (int32_t ii = 0; ii < count; ++ii) {
+          std::cerr << " " << vec[ii];
+        }
+        std::cerr << std::endl;
+      };
+      printVec("Shape", shapes, dim);
+      printVec("Stride", stridesInBytes, dim - 1);
+      printVec("tileShapes", tileShapes, dim);
+      printVec("tileStrides", tileStrides, dim);
       std::cerr << "swizzleType: " << int(swizzleType) << std::endl;
       FLASHINFER_CHECK(false);
     }
@@ -662,10 +668,12 @@ struct KernelParams {
     return desc;
   }
 
-  // Setup the kernel parameters.
+  // Setup the kernel parameters. totalNumCtas is the launched CTA count when it can exceed the SM
+  // count (multi-wave KV split), else 0.
   template <class FmhaOptions_, class KernelMeta>
   static KernelParams setKernelParams(FmhaOptions_ const& options, KernelMeta const& kernelMeta,
-                                      int32_t maxNumCtasQ, int32_t maxNumCtasKv) {
+                                      int32_t maxNumCtasQ, int32_t maxNumCtasKv,
+                                      int32_t totalNumCtas) {
     // Create the return struct.
     KernelParams params;
     // Memset the kernel parameters to 0.
@@ -755,11 +763,29 @@ struct KernelParams {
 
     // If sparse MLA is enabled, the shape and stride for K need to be updated for 2D layout
     // (numTokensKvInPagedKv, headDimQk).
+    // With INT_MAX rows the map would be in TMA's large allocation class, where a -1 index may
+    // load from anywhere in the 128 KiB after the base and fault past a smaller pool.
+    // Token-sparse MQA (not MLA) flattens V the same way with its own base pointer. Its pages
+    // hold one token, so the page strides are the row strides: K and V may be views of one row.
     if (options.isSparseMla()) {
-      shapeK = std::vector<uint64_t>{static_cast<uint64_t>(options.mHeadDimQk),
-                                     static_cast<uint64_t>(INT_MAX)};
-      strideK = std::vector<uint64_t>{1, static_cast<uint64_t>(options.mHeadDimQk)};
+      FLASHINFER_CHECK(options.mSparseKvNumRowsK > 0 &&
+                           static_cast<uint64_t>(options.mSparseKvNumRowsK) <= (uint64_t(1) << 32),
+                       "Sparse attention K pool row count must be in [1, 2^32], got",
+                       options.mSparseKvNumRowsK);
+      uint64_t const numRowsK = static_cast<uint64_t>(options.mSparseKvNumRowsK);
+      shapeK = std::vector<uint64_t>{static_cast<uint64_t>(options.mHeadDimQk), numRowsK};
+      strideK = std::vector<uint64_t>{
+          1, static_cast<uint64_t>(options.isMla() ? options.mHeadDimQk : options.kStrideBatch)};
       tileShapeKv[1] = 1;
+    }
+    if (options.isSparseMqa()) {
+      FLASHINFER_CHECK(options.mSparseKvNumRowsV > 0 &&
+                           static_cast<uint64_t>(options.mSparseKvNumRowsV) <= (uint64_t(1) << 32),
+                       "Token-sparse MQA V pool row count must be in [1, 2^32], got",
+                       options.mSparseKvNumRowsV);
+      shapeV = std::vector<uint64_t>{static_cast<uint64_t>(options.mHeadDimV),
+                                     static_cast<uint64_t>(options.mSparseKvNumRowsV)};
+      strideV = std::vector<uint64_t>{1, static_cast<uint64_t>(options.vStrideBatch)};
     }
     // K and V might use different tileShapes.
     std::vector<uint32_t> tileShapeK(tileShapeKv);
@@ -781,9 +807,17 @@ struct KernelParams {
                                                  options.isSparseMla() &&
                                                  options.slidingWindowKvPoolPtr != nullptr;
     if (useSparseMlaSlidingWindowKvPool) {
+      FLASHINFER_CHECK(
+          options.mSlidingWindowKvPoolNumRows > 0 &&
+              static_cast<uint64_t>(options.mSlidingWindowKvPoolNumRows) <= (uint64_t(1) << 32),
+          "Sparse MLA sliding-window KV pool row count must be in [1, 2^32], got",
+          options.mSlidingWindowKvPoolNumRows);
+      std::vector<uint64_t> const shapeKSlidingWindow{
+          static_cast<uint64_t>(options.mHeadDimQk),
+          static_cast<uint64_t>(options.mSlidingWindowKvPoolNumRows)};
       params.tmaKSlidingWindowKvPool_ =
-          buildNdTmaDescriptor(options, kernelMeta.mDataTypeK, shapeK, strideK, tileShapeK,
-                               const_cast<void*>(options.slidingWindowKvPoolPtr),
+          buildNdTmaDescriptor(options, kernelMeta.mDataTypeK, shapeKSlidingWindow, strideK,
+                               tileShapeK, const_cast<void*>(options.slidingWindowKvPoolPtr),
                                /*swizzled = */ swizzleKv, /*unpack4b = */ storeTransformedKvInTmem);
     }
 
@@ -845,6 +879,8 @@ struct KernelParams {
     params.ptrO = options.oPtr;
     // The output scaling factor buffer.
     params.ptrSfO = options.oSfPtr;
+    params.ptrDsv4InvRopeCosSinCache = options.dsv4InvRopeCosSinCachePtr;
+    params.ptrDsv4OScale = options.dsv4OScalePtr;
 
     // TRT-LLM restrictions: the quantization scales must be on the device.
     params.ptrOutputScale = options.outputScalePtr;
@@ -852,12 +888,17 @@ struct KernelParams {
     // The sequence lengths for Kv.
     params.ptrSeqLensKv = options.seqLensKvPtr;
     params.ptrSparseMlaTopKLens = options.sparseMlaTopKLensPtr;
+    params.ptrVariableWindowTokenStarts = options.variableWindowTokenStartsPtr;
+    params.ptrVariableWindowTokenEnds = options.variableWindowTokenEndsPtr;
 
     // Attention sink
     params.ptrAttentionSinks = options.ptrAttentionSinks;
 
     // The partial buffers' pointers when the multiCtasKv mode is enabled.
-    int64_t partialStatsBufferSize = options.mMultiProcessorCount * kernelMeta.mStepQ;
+    // Size the partial stats for every launched CTA when there are more CTAs than SMs.
+    int64_t partialStatsBufferSize =
+        static_cast<int64_t>(std::max(options.mMultiProcessorCount, totalNumCtas)) *
+        kernelMeta.mStepQ;
     params.ptrMultiCtasKvCounter = options.multiCtasKvCounterPtr;
     params.ptrPartialStats = reinterpret_cast<float2*>(options.multiCtasKvScratchPtr);
     params.ptrPartialO = params.ptrPartialStats + partialStatsBufferSize;
@@ -869,10 +910,11 @@ struct KernelParams {
     params.ptrScaleSfO = options.oSfScalePtr;
     params.mScaleSfO = options.mScaleSfO;
 
-    params.mAttentionWindowSize = options.mAttentionWindowSize;
+    params.mLeftSlidingWindow = options.mLeftSlidingWindow;
+    params.mRightSlidingWindow = options.mRightSlidingWindow;
     if (isSlidingOrChunkedCausalMask(
             static_cast<TrtllmGenAttentionMaskType>(kernelMeta.mMaskType)) &&
-        options.mChunkedAttentionSize != INT_MAX) {
+        options.mChunkedAttentionSize > 0) {
       FLASHINFER_CHECK((options.mChunkedAttentionSize & (options.mChunkedAttentionSize - 1)) == 0,
                        "Chunked attention size must be a power of 2");
       params.mChunkedAttentionSizeLog2 = std::log2(options.mChunkedAttentionSize);
@@ -899,7 +941,6 @@ struct KernelParams {
     params.mSumOfSeqLensQ = options.mSumOfSeqLensQ;
     params.mSumOfSeqLensKv = options.mSumOfSeqLensKv;
     params.mBatchSize = options.mBatchSize;
-    params.mChunkedAttentionSizeLog2 = 0;
     params.mNumHeadsQ = options.mNumHeadsQ;
     params.mNumHeadsKv = options.mNumHeadsKv;
     params.mNumHeadsQPerKv = options.mNumHeadsQPerKv;
@@ -907,6 +948,7 @@ struct KernelParams {
     params.mNumHiddenEltsO = options.mNumHeadsQ * options.mHeadDimQk;
     params.mNumTokensPerCtaQ = numTokensPerCtaQ;
     params.mOutputScale = options.outputScale;
+    params.mDsv4ScaleBufM = options.mDsv4ScaleBufM;
     params.mScaleSoftmaxLog2 = options.scaleSoftmaxLog2;
     params.mSkipSoftmaxThresholdScaleFactor = options.mSkipSoftmaxThresholdScaleFactor;
     params.mStartTokenIdxSfO = options.mSfStartTokenIdx;

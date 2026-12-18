@@ -360,7 +360,6 @@ def make_dkg_runners(inputs: HcaInputs) -> BackendRunners:
     )
     compiled = batch_hca._compile_hca_kernel(
         case.compressed_page_size,
-        case.q_len,
         True,
         case.dkg_persistent,
         required_workspace == 0,
@@ -450,6 +449,8 @@ def make_trtllm_runners(inputs: HcaInputs) -> BackendRunners:
             inputs.workspace,
             counters,
             inputs.sparse_indices,
+            inputs.sparse_indices,
+            False,
             inputs.seq_lens,
             inputs.sparse_topk_lens,
             softmax_scale,
